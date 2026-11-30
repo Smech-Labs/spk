@@ -2,11 +2,7 @@ mod resolver {
     //! Dependency resolver for spk.
     //!
     //! Debian-style versions, version constraints, alternatives (`a | b`),
-    //! virtual packages (`provides`), `conflicts`, and a backtracking solver that
-    //! produces an install order or an explanation of why no solution exists.
-    //!
-    //! Installed packages are treated as fixed: the solver never upgrades or
-    //! removes anything that is already installed, it only adds packages.
+    //! virtual packages (`provides`), `conflicts`, and plan ordering for libsolv.
 
     use std::cmp::Ordering;
     use std::collections::{HashMap, HashSet};
@@ -126,15 +122,6 @@ mod resolver {
             }
         }
 
-        fn symbol(&self) -> &'static str {
-            match self {
-                Op::Ge => ">=",
-                Op::Le => "<=",
-                Op::Gt => ">>",
-                Op::Lt => "<<",
-                Op::Eq => "=",
-            }
-        }
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -151,12 +138,6 @@ mod resolver {
             }
         }
 
-        pub fn display(&self) -> String {
-            match &self.constraint {
-                None => self.name.clone(),
-                Some((op, v)) => format!("{} ({} {})", self.name, op.symbol(), v),
-            }
-        }
     }
 
     /// Parse one dependency, e.g. `libfoo` or `libfoo (>= 1.2-3)`.
@@ -297,12 +278,10 @@ mod resolver {
 
     // ── Solver ───────────────────────────────────────────────────────────────────
 
-    const STEP_LIMIT: usize = 200_000;
-
     pub struct Universe {
         /// Everything the repositories offer (all versions).
         pub available: Vec<Pkg>,
-        /// What is installed now; these are never changed by the solver.
+        /// What is installed now; libsolv may plan upgrades but not removals.
         pub installed: Vec<Pkg>,
     }
 
@@ -312,8 +291,6 @@ mod resolver {
         NotFound(String),
         /// Candidates exist but none can be chosen; the string explains why.
         Unsatisfiable(String),
-        /// The search exceeded its step limit.
-        TooComplex,
     }
 
     impl SolveError {
@@ -321,263 +298,34 @@ mod resolver {
             match self {
                 SolveError::NotFound(d) => format!("no package provides '{d}'"),
                 SolveError::Unsatisfiable(why) => why.clone(),
-                SolveError::TooComplex => {
-                    "the dependency search became too large to finish; try installing the \
-                     pieces separately"
-                        .to_string()
-                }
             }
         }
     }
 
-    struct Chosen {
-        pkg: Pkg,
-        installed: bool,
-    }
-
-    struct Ctx {
-        steps: usize,
-        aborted: bool,
-        fail_depth: usize,
-        fail_msg: Option<String>,
-    }
-
-    type Goal = (Vec<Dep>, String);
-
-    pub struct Solver<'a> {
-        uni: &'a Universe,
-        by_name: HashMap<&'a str, Vec<usize>>,
-        by_provide: HashMap<&'a str, Vec<usize>>,
-    }
-
-    impl<'a> Solver<'a> {
-        pub fn new(uni: &'a Universe) -> Solver<'a> {
-            let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-            let mut by_provide: HashMap<&str, Vec<usize>> = HashMap::new();
-            for (i, p) in uni.available.iter().enumerate() {
-                by_name.entry(p.name.as_str()).or_default().push(i);
-                for (n, _) in &p.provides {
-                    by_provide.entry(n.as_str()).or_default().push(i);
+    pub fn order_packages(owned: &[Pkg]) -> Vec<Pkg> {
+        let new: Vec<&Pkg> = owned.iter().collect();
+        let mut done: HashSet<String> = HashSet::new();
+        let mut out: Vec<Pkg> = Vec::new();
+        fn visit<'a>(
+            p: &'a Pkg,
+            new: &[&'a Pkg],
+            done: &mut HashSet<String>,
+            out: &mut Vec<Pkg>,
+        ) {
+            if !done.insert(p.name.clone()) {
+                return;
+            }
+            for alts in &p.depends {
+                if let Some(dep_pkg) = new.iter().find(|q| alts.iter().any(|d| q.satisfies(d))) {
+                    visit(dep_pkg, new, done, out);
                 }
             }
-            Solver { uni, by_name, by_provide }
+            out.push(p.clone());
         }
-
-        /// Resolve `requests` (each a disjunction of alternatives) against the
-        /// universe and return the packages to install, dependencies first.
-        pub fn solve(&self, requests: &[Vec<Dep>]) -> Result<Vec<Pkg>, SolveError> {
-            // A request nobody can ever satisfy is a clearer error than a failed search.
-            for alts in requests {
-                if alts.iter().all(|d| self.candidates(d).is_empty() && !self.installed_satisfies(d)) {
-                    // Distinguish "nothing by that name exists" from "it exists
-                    // but not in a version that fits".
-                    if let Some(d) = alts.iter().find(|d| self.versions_of(&d.name).is_some()) {
-                        return Err(SolveError::Unsatisfiable(format!(
-                            "request needs {}: {}",
-                            d.display(),
-                            self.versions_of(&d.name).unwrap_or_default()
-                        )));
-                    }
-                    return Err(SolveError::NotFound(alts[0].display()));
-                }
-            }
-            let mut chosen: Vec<Chosen> = self
-                .uni
-                .installed
-                .iter()
-                .map(|p| Chosen { pkg: p.clone(), installed: true })
-                .collect();
-            let goals: Vec<Goal> = requests
-                .iter()
-                .rev()
-                .map(|alts| (alts.clone(), "request".to_string()))
-                .collect();
-            let mut ctx = Ctx { steps: 0, aborted: false, fail_depth: 0, fail_msg: None };
-            if self.search(&mut chosen, goals, &mut ctx) {
-                Ok(Self::order(&chosen))
-            } else if ctx.aborted {
-                Err(SolveError::TooComplex)
-            } else {
-                Err(SolveError::Unsatisfiable(
-                    ctx.fail_msg.unwrap_or_else(|| "no consistent set of packages exists".to_string()),
-                ))
-            }
+        for p in &new {
+            visit(p, &new, &mut done, &mut out);
         }
-
-        fn installed_satisfies(&self, dep: &Dep) -> bool {
-            self.uni.installed.iter().any(|p| p.satisfies(dep))
-        }
-
-        /// "available versions: a, b" for a package name, or None if no package
-        /// of that name exists (installed or available).
-        fn versions_of(&self, name: &str) -> Option<String> {
-            let mut vs: Vec<&str> = self
-                .by_name
-                .get(name)
-                .map(|v| v.iter().map(|&i| self.uni.available[i].version.as_str()).collect())
-                .unwrap_or_default();
-            vs.sort_by(|a, b| compare_versions(b, a));
-            let installed = self.uni.installed.iter().find(|p| p.name == name);
-            if vs.is_empty() && installed.is_none() {
-                return None;
-            }
-            let mut parts = Vec::new();
-            if !vs.is_empty() {
-                parts.push(format!("available versions: {}", vs.join(", ")));
-            }
-            if let Some(p) = installed {
-                parts.push(format!("installed: {}", p.version));
-            }
-            Some(parts.join("; "))
-        }
-
-        /// Candidates for `dep`: packages with that exact name first (newest
-        /// version first), then packages that provide it.
-        fn candidates(&self, dep: &Dep) -> Vec<&'a Pkg> {
-            let mut named: Vec<&Pkg> = self
-                .by_name
-                .get(dep.name.as_str())
-                .map(|v| v.iter().map(|&i| &self.uni.available[i]).collect())
-                .unwrap_or_default();
-            named.retain(|p| p.satisfies(dep));
-            named.sort_by(|a, b| compare_versions(&b.version, &a.version));
-
-            let mut provided: Vec<&Pkg> = self
-                .by_provide
-                .get(dep.name.as_str())
-                .map(|v| v.iter().map(|&i| &self.uni.available[i]).collect())
-                .unwrap_or_default();
-            provided.retain(|p| p.name != dep.name && p.satisfies(dep));
-            provided.sort_by(|a, b| a.name.cmp(&b.name).then(compare_versions(&b.version, &a.version)));
-
-            named.extend(provided);
-            named
-        }
-
-        fn conflict_with(chosen: &[Chosen], cand: &Pkg) -> Option<String> {
-            for c in chosen {
-                if c.pkg.name == cand.name {
-                    continue;
-                }
-                if let Some(d) = c.pkg.conflicts.iter().find(|d| cand.satisfies(d)) {
-                    return Some(format!(
-                        "{} {} conflicts with {} (declared by {})",
-                        cand.name, cand.version, d.display(), c.pkg.name
-                    ));
-                }
-                if let Some(d) = cand.conflicts.iter().find(|d| c.pkg.satisfies(d)) {
-                    return Some(format!(
-                        "{} {} conflicts with installed/selected {} {} ({})",
-                        cand.name, cand.version, c.pkg.name, c.pkg.version, d.display()
-                    ));
-                }
-            }
-            None
-        }
-
-        fn search(&self, chosen: &mut Vec<Chosen>, mut goals: Vec<Goal>, ctx: &mut Ctx) -> bool {
-            ctx.steps += 1;
-            if ctx.steps > STEP_LIMIT {
-                ctx.aborted = true;
-                return false;
-            }
-            let Some((alts, why)) = goals.pop() else {
-                return true;
-            };
-            if alts.iter().any(|d| chosen.iter().any(|c| c.pkg.satisfies(d))) {
-                return self.search(chosen, goals, ctx);
-            }
-
-            let mut reasons: Vec<String> = Vec::new();
-            for dep in &alts {
-                for cand in self.candidates(dep) {
-                    if let Some(held) = chosen.iter().find(|c| c.pkg.name == cand.name) {
-                        reasons.push(format!(
-                            "{} {} is {} but {} is needed",
-                            held.pkg.name,
-                            held.pkg.version,
-                            if held.installed { "installed" } else { "already selected" },
-                            dep.display()
-                        ));
-                        continue;
-                    }
-                    if let Some(why_not) = Self::conflict_with(chosen, cand) {
-                        reasons.push(why_not);
-                        continue;
-                    }
-                    chosen.push(Chosen { pkg: cand.clone(), installed: false });
-                    let mut next = goals.clone();
-                    for alts in cand.depends.iter().rev() {
-                        next.push((alts.clone(), cand.name.clone()));
-                    }
-                    if self.search(chosen, next, ctx) {
-                        return true;
-                    }
-                    chosen.pop();
-                    if ctx.aborted {
-                        return false;
-                    }
-                }
-            }
-
-            let wanted = alts.iter().map(|d| d.display()).collect::<Vec<_>>().join(" | ");
-            let mut msg = format!("{why} needs {wanted}");
-            if reasons.is_empty() {
-                for d in &alts {
-                    if let Some(p) = self.uni.installed.iter().find(|p| p.name == d.name) {
-                        msg.push_str(&format!(": installed {} {} does not satisfy it", p.name, p.version));
-                    }
-                }
-                if !msg.contains(':') {
-                    match alts.iter().find_map(|d| self.versions_of(&d.name)) {
-                        Some(v) => msg.push_str(&format!(": no version fits ({v})")),
-                        None => msg.push_str(": no available package satisfies it"),
-                    }
-                }
-            } else {
-                msg.push_str(&format!(": {}", reasons.join("; ")));
-            }
-            if chosen.len() >= ctx.fail_depth {
-                ctx.fail_depth = chosen.len();
-                ctx.fail_msg = Some(msg);
-            }
-            false
-        }
-
-        /// Order the newly selected packages so dependencies come first.
-        /// Dependency cycles are legal: back-edges are ignored.
-        fn order(chosen: &[Chosen]) -> Vec<Pkg> {
-            let owned: Vec<Pkg> = chosen.iter().filter(|c| !c.installed).map(|c| c.pkg.clone()).collect();
-            Self::order_packages(&owned)
-        }
-
-        /// Dependencies-first order for an already chosen set of new packages.
-        /// Shared with the optional libsolv backend, which only picks the set.
-        pub fn order_packages(owned: &[Pkg]) -> Vec<Pkg> {
-            let new: Vec<&Pkg> = owned.iter().collect();
-            let mut done: HashSet<String> = HashSet::new();
-            let mut out: Vec<Pkg> = Vec::new();
-            fn visit<'a>(
-                p: &'a Pkg,
-                new: &[&'a Pkg],
-                done: &mut HashSet<String>,
-                out: &mut Vec<Pkg>,
-            ) {
-                if !done.insert(p.name.clone()) {
-                    return;
-                }
-                for alts in &p.depends {
-                    if let Some(dep_pkg) = new.iter().find(|q| alts.iter().any(|d| q.satisfies(d))) {
-                        visit(dep_pkg, new, done, out);
-                    }
-                }
-                out.push(p.clone());
-            }
-            for p in &new {
-                visit(p, &new, &mut done, &mut out);
-            }
-            out
-        }
+        out
     }
 
     // ── Tests ────────────────────────────────────────────────────────────────────
@@ -585,18 +333,6 @@ mod resolver {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        fn p(name: &str, version: &str, depends: &str) -> Pkg {
-            Pkg::new(name, version, depends, "", "")
-        }
-
-        fn uni(available: Vec<Pkg>, installed: Vec<Pkg>) -> Universe {
-            Universe { available, installed }
-        }
-
-        fn names(plan: &[Pkg]) -> Vec<String> {
-            plan.iter().map(|p| p.name.clone()).collect()
-        }
 
         #[test]
         fn version_ordering_follows_dpkg() {
@@ -622,116 +358,6 @@ mod resolver {
             assert_eq!(d[1][1].constraint, Some((Op::Lt, "2".to_string())));
             assert!(d[2][0].constraint.is_none());
             assert!(parse_depends("").is_empty());
-        }
-
-        #[test]
-        fn installs_dependencies_first() {
-            let u = uni(vec![p("app", "1", "lib"), p("lib", "1", "base"), p("base", "1", "")], vec![]);
-            let plan = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap();
-            assert_eq!(names(&plan), vec!["base", "lib", "app"]);
-        }
-
-        #[test]
-        fn skips_installed_packages() {
-            let u = uni(vec![p("app", "1", "lib"), p("lib", "1", "")], vec![p("lib", "1", "")]);
-            let plan = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap();
-            assert_eq!(names(&plan), vec!["app"]);
-        }
-
-        #[test]
-        fn picks_newest_version_that_fits_constraint() {
-            let u = uni(
-                vec![p("app", "1", "lib (<< 2)"), p("lib", "1.5", ""), p("lib", "2.1", ""), p("lib", "1.9", "")],
-                vec![],
-            );
-            let plan = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap();
-            let lib = plan.iter().find(|x| x.name == "lib").unwrap();
-            assert_eq!(lib.version, "1.9");
-        }
-
-        #[test]
-        fn falls_back_to_alternative() {
-            let u = uni(vec![p("app", "1", "missing | other"), p("other", "1", "")], vec![]);
-            let plan = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap();
-            assert_eq!(names(&plan), vec!["other", "app"]);
-        }
-
-        #[test]
-        fn resolves_virtual_packages() {
-            let mta = Pkg::new("postfix", "3", "", "mail-agent", "");
-            let u = uni(vec![p("app", "1", "mail-agent"), mta], vec![]);
-            let plan = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap();
-            assert_eq!(names(&plan), vec!["postfix", "app"]);
-        }
-
-        #[test]
-        fn unversioned_provides_do_not_satisfy_versioned_deps() {
-            let u = uni(
-                vec![p("app", "1", "mail-agent (>= 2)"), Pkg::new("postfix", "3", "", "mail-agent", "")],
-                vec![],
-            );
-            assert!(Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).is_err());
-        }
-
-        #[test]
-        fn backtracks_around_conflicts() {
-            // app needs x | y and z. x conflicts with z, so y must be chosen.
-            let x = Pkg::new("x", "1", "", "", "z");
-            let u = uni(vec![p("app", "1", "x | y, z"), x, p("y", "1", ""), p("z", "1", "")], vec![]);
-            let plan = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap();
-            let n = names(&plan);
-            assert!(n.contains(&"y".to_string()) && !n.contains(&"x".to_string()));
-        }
-
-        #[test]
-        fn conflict_with_installed_package_is_reported() {
-            let installed = Pkg::new("old", "1", "", "", "app");
-            let u = uni(vec![p("app", "1", "")], vec![installed]);
-            let err = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap_err();
-            assert!(err.message().contains("conflicts"), "{}", err.message());
-        }
-
-        #[test]
-        fn missing_dependency_names_the_culprit() {
-            let u = uni(vec![p("app", "1", "ghost")], vec![]);
-            let err = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap_err();
-            let m = err.message();
-            assert!(m.contains("ghost") && m.contains("app"), "{m}");
-        }
-
-        #[test]
-        fn unknown_request_is_not_found() {
-            let u = uni(vec![], vec![]);
-            match Solver::new(&u).solve(&[vec![parse_dep("nothing").unwrap()]]) {
-                Err(SolveError::NotFound(n)) => assert_eq!(n, "nothing"),
-                other => panic!("unexpected: {other:?}"),
-            }
-        }
-
-        #[test]
-        fn unmet_version_lists_what_exists() {
-            let u = uni(vec![p("app", "1", "lib (<< 1)"), p("lib", "2.0", ""), p("lib", "3.0", "")], vec![]);
-            let err = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap_err();
-            assert!(err.message().contains("available versions: 3.0, 2.0"), "{}", err.message());
-            let err = Solver::new(&u).solve(&[vec![parse_dep("lib (>= 9)").unwrap()]]).unwrap_err();
-            assert!(matches!(err, SolveError::Unsatisfiable(_)), "{err:?}");
-            assert!(err.message().contains("3.0"), "{}", err.message());
-        }
-
-        #[test]
-        fn installed_version_too_old_is_explained() {
-            let u = uni(vec![p("app", "1", "lib (>= 2)")], vec![p("lib", "1", "")]);
-            let err = Solver::new(&u).solve(&[vec![parse_dep("app").unwrap()]]).unwrap_err();
-            assert!(err.message().contains("installed lib 1"), "{}", err.message());
-        }
-
-        #[test]
-        fn dependency_cycles_are_allowed() {
-            let u = uni(vec![p("a", "1", "b"), p("b", "1", "a")], vec![]);
-            let plan = Solver::new(&u).solve(&[vec![parse_dep("a").unwrap()]]).unwrap();
-            let mut n = names(&plan);
-            n.sort();
-            assert_eq!(n, vec!["a", "b"]);
         }
 
         #[test]
@@ -763,7 +389,9 @@ const RED: &str = "\x1b[31m";
 const MAGENTA: &str = "\x1b[35m";
 
 // ── Config ────────────────────────────────────────────────────────────────────
-const VERSION: &str = "2.5.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+mod transaction;
 // Fallback used only if /etc/spk-repo-conf.yaml is missing or fails to parse
 // (e.g. a system that predates this file, or one where it was deleted).
 const DEFAULT_RELEASE_URL: &str =
@@ -1044,7 +672,7 @@ fn parse_index_pins(text: &str) -> (HashMap<(String, String), String>, HashMap<S
 }
 
 fn state_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(env::var("SPK_STATE_DIR").unwrap_or_else(|_| "/var/lib/spk".to_string()))
+    env::var_os("SPK_STATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(target_root()).join("var/lib/spk"))
 }
 
 fn now_unix() -> u64 {
@@ -1096,31 +724,44 @@ fn check_signed_index(
             )));
         }
     }
-    if fs::create_dir_all(&marker_dir).is_ok() {
-        let _ = fs::write(&marker, generated.to_string());
+    if !DEFER_ROLLBACK.with(|f| f.get()) {
+        record_rollback_marker(&marker, generated);
     }
     let (pins, latest) = parse_index_pins(&text);
     Ok(VerifiedIndex { meta: text, pins, latest, generated: Some(generated), signed: true })
 }
 
+fn record_rollback_marker(marker: &Path, generated: u64) {
+    if let Some(parent) = marker.parent() {
+        if fs::create_dir_all(parent).is_ok() {
+            let seen = fs::read_to_string(marker).ok().and_then(|s|s.trim().parse::<u64>().ok()).unwrap_or(0);
+            let _ = fs::write(marker, generated.max(seen).to_string());
+        }
+    }
+}
+
+fn commit_rollback_markers(repos: &[Repo]) {
+    for repo in repos {
+        let key = format!("{}|{}", repo.name, repo.url);
+        let result = INDEX_CACHE.with(|c|c.borrow().get(&key).cloned());
+        if let Some(Ok(index)) = result {
+            if let Some(generated) = index.generated.filter(|_|index.signed) {
+                let safe: String = repo.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' {c} else {'_'}).collect();
+                record_rollback_marker(&state_dir().join("index-generated").join(safe),generated);
+            }
+        }
+    }
+}
+
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = format!(
-        "/tmp/spk-fetch-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    );
-    let ok = Command::new("curl")
-        .args(["-sfL", "--max-time", "120", "-o", &tmp, url])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let data = if ok { fs::read(&tmp).map_err(|e| e.to_string()) } else { Err(format!("cannot fetch {url}")) };
-    let _ = fs::remove_file(&tmp);
-    data
+    let output = Command::new("curl").args(["--disable","--globoff","-sfL","--max-time","120","--url",url])
+        .output().map_err(|err| format!("cannot fetch {url}: {err}"))?;
+    if output.status.success() { Ok(output.stdout) } else { Err(format!("cannot fetch {url}")) }
 }
 
 thread_local! {
+    static DEFER_ROLLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static QUIET_TRANSACTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INDEX_CACHE: std::cell::RefCell<HashMap<String, Result<std::rc::Rc<VerifiedIndex>, IndexError>>> =
         std::cell::RefCell::new(HashMap::new());
     static WARNED: std::cell::RefCell<std::collections::HashSet<String>> =
@@ -1165,7 +806,7 @@ fn verified_index(repo: &Repo) -> Result<std::rc::Rc<VerifiedIndex>, IndexError>
                 if !is_file_url(&repo.url) {
                     WARNED.with(|w| {
                         if w.borrow_mut().insert(repo.name.clone()) {
-                            println!(
+                            eprintln!(
                                 "{YELLOW}[spk] WARNING: repo '{}' is not signed; its contents are not verified. \
                                  Add `key:` to its entry in {REPO_CONF_PATH}.{R}",
                                 repo.name
@@ -1174,11 +815,11 @@ fn verified_index(repo: &Repo) -> Result<std::rc::Rc<VerifiedIndex>, IndexError>
                     });
                 }
                 let text = String::from_utf8_lossy(&meta).to_string();
-                let (_pins, latest) = parse_index_pins(&text);
+                let (pins, latest) = parse_index_pins(&text);
                 Ok(std::rc::Rc::new(VerifiedIndex {
                     generated: index_generated(&text),
                     meta: text,
-                    pins: HashMap::new(),
+                    pins,
                     latest,
                     signed: false,
                 }))
@@ -1191,7 +832,11 @@ fn verified_index(repo: &Repo) -> Result<std::rc::Rc<VerifiedIndex>, IndexError>
 
 /// Version recorded in an .spkg's control file.
 fn spkg_control_version(path: &str) -> Option<String> {
-    let outer = Command::new("tar").args(["-xOf", path, "control.tar.xz"]).output().ok()?;
+    archive_control(Path::new(path)).map(|m| m.version)
+}
+
+fn archive_control(path: &Path) -> Option<ControlMeta> {
+    let outer = Command::new("tar").arg("-xOf").arg(path).arg("control.tar.xz").output().ok()?;
     if !outer.status.success() {
         return None;
     }
@@ -1205,12 +850,12 @@ fn spkg_control_version(path: &str) -> Option<String> {
     child.stdin.take()?.write_all(&outer.stdout).ok()?;
     let out = child.wait_with_output().ok()?;
     let meta = parse_control(&String::from_utf8_lossy(&out.stdout));
-    if meta.version.is_empty() { None } else { Some(meta.version) }
+    if !out.status.success() || meta.version.is_empty() || meta.name.is_empty() { None } else { Some(meta) }
 }
 
 fn curl_to(url: &str, dest: &str) -> bool {
     Command::new("curl")
-        .args(["-sfL", "-o", dest, url])
+        .args(["--disable", "--globoff", "-sfL", "-o", dest, "--url", url])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -1239,7 +884,7 @@ fn fetch_package_ext(pkg: &str, ext: &str, dest_tmp: &str) -> bool {
         let trust = match trust_of(repo) {
             Ok(t) => t,
             Err(TrustError::Disallowed(m)) => {
-                println!("{YELLOW}[spk] Skipping: {m}{R}");
+                eprintln!("{YELLOW}[spk] Skipping: {m}{R}");
                 continue;
             }
             Err(TrustError::Broken(m)) => {
@@ -1371,7 +1016,7 @@ fn print_banner() {
     println!("{BOLD}{RED}     ███████╗██████╔╝█████╔╝     ███████╗██║   ██║█████╔╝ {R}");
     println!("{BOLD}{RED}     ╚════██║██╔═══╝ ██╔═██╗     ╚════██║██║   ██║██╔═██╗ {R}");
     println!("{BOLD}{RED}     ███████║██║     ██║  ██╗    ███████║╚██████╔╝██║  ██╗{R}");
-    println!("{BOLD}{CYAN}          SMECH SOVEREIGN PACKAGE KEEPER  v{VERSION}{R}");
+    println!("{BOLD}{CYAN}          SMECH PACKAGE KEEPER  v{VERSION}{R}");
     println!("{BOLD}{MAGENTA}========================================================================{R}");
 }
 
@@ -1380,7 +1025,7 @@ fn print_help() {
     println!("{BOLD}USAGE:{R}  spk <COMMAND> [args...]");
     println!();
     println!("{BOLD}PACKAGE MANAGEMENT{R}");
-    println!("    {GREEN}install <pkg>...{R}           Fetch and install packages from a repo");
+    println!("    {GREEN}install <pkg>... [-y]{R}           Fetch and install packages from a repo");
     println!("                                     (--dry-run shows the plan only; packages pulled");
     println!("                                     in as dependencies are marked [auto])");
     println!("    {GREEN}install --local-package <path>{R}  Install a local .spkg file (the only");
@@ -1388,7 +1033,7 @@ fn print_help() {
     println!("                                     to 'install' is rejected on purpose)");
     println!("    {GREEN}local-package-repo <folder>{R}  Point 'install <name>' at a local folder");
     println!("                                     of .spkg files too (priority 1)");
-    println!("    {GREEN}remove <pkg> [-y] [--force]{R}  Uninstall a package (checks reverse deps");
+    println!("    {GREEN}remove <pkg>... [-y] [--force]{R}  Uninstall a package (checks reverse deps");
     println!("                                     and never deletes a file another");
     println!("                                     installed package also owns)");
     println!("    {GREEN}list{R}                       Show installed packages (--upgradable, --available,");
@@ -1396,7 +1041,7 @@ fn print_help() {
     println!("    {GREEN}update{R}                     Check every repo's index and count upgrades");
     println!("    {GREEN}upgrade [pkg...] [-y] [-n]{R} Upgrade packages that have a newer version");
     println!("                                     (-n/--dry-run lists them; held ones are skipped)");
-    println!("    {GREEN}reinstall <pkg>...{R}         Fetch and install the same package again");
+    println!("    {GREEN}reinstall <pkg>... [-y]{R}         Fetch and install the same package again");
     println!("    {GREEN}autoremove [-y] [-n]{R}       Remove dependencies nothing needs any more");
     println!("    {GREEN}search <term>...{R}           Search installed and published packages");
     println!("    {GREEN}info <pkg>{R}                 Versions, status, dependencies, reverse deps");
@@ -1416,56 +1061,27 @@ fn print_help() {
     println!("    {GREEN}solve <pkg>{R}                Show what installing a package would do");
     println!("                                     (versions, alternatives, conflicts) without");
     println!("                                     installing; needs the repo's index.meta");
-    println!("    {GREEN}create-live-image <out.iso>{R}  Build a bootable image straight from a");
-    println!("                                     repo's published packages (needs a repo");
-    println!("                                     with index.txt -- see phase_bundle_spkg_packages)");
-    println!("    {GREEN}system-upgrade{R}             Re-fetch and reinstall all known packages");
-    println!();
-    println!("{BOLD}PACKAGE BUILD (pure Rust, no spk-compile.py involved){R}");
-    println!("    {GREEN}compile <recipe> [-o out.spkg]{R}  Build ONE package's source into a");
-    println!("                                     .spkg (recipe = control-style header +");
-    println!("                                     #--build--/#--install-- script blocks)");
-    println!();
-    println!("{BOLD}IMAGE BUILD (native orchestration via spk-compile.py){R}");
-    println!("    {GREEN}build-image smechos{R}        Full SmechOS build");
-    println!("    {GREEN}build-image smechos  --phase <p>{R}  Single SmechOS phase");
-    println!("    {GREEN}build-image iso smechos{R}    SmechOS install ISO");
-    println!("    {GREEN}build-image --list smechos{R} List SmechOS build phases");
+    println!("    {GREEN}system-upgrade [-y] [-n]{R}   Upgrade installed packages in one transaction");
+    println!("    -y/--yes authorizes install, remove, and upgrade without a terminal.");
     println!();
     println!("{BOLD}PACKAGEKIT BACKEND (called by PackageKit daemon -- not for manual use){R}");
     println!("    {GREEN}packagekit-backend{R}         Speak PackageKit script protocol on stdin/stdout");
     println!();
     println!("{BOLD}OTHER{R}");
-    println!("    {GREEN}version{R}                    Print version");
-    println!("    {GREEN}about{R}                      Workstation specs + credits");
+    println!("    {GREEN}version{R}                    Print version and project information");
     println!("    {GREEN}help{R}                       This help");
     println!();
     println!("  Docs: {CYAN}{DOCS_URL}{R}");
     println!();
 }
 
-fn print_about() {
-    print_banner();
-    println!("{BOLD}SPK -- Smech Package Keeper{R}");
-    println!("  Version:    {VERSION}");
-    println!("  License:    MIT");
-    println!("  Homepage:   {CYAN}{DOCS_URL}/smechos.html#spk{R}");
-    println!("  Source:     {CYAN}https://github.com/Smech-Labs/spk{R}");
-    println!();
-    println!("{BOLD}Developed by{R}");
-    println!("  Smech Labs -- https://labs.smech.xyz");
-    println!("  Lead:  Smech");
-    println!("  Co-dev: Gemini (Google DeepMind)");
-    println!("  Co-dev: Claude (Anthropic)");
-    println!("  First release: 2026");
-    println!();
-    println!("{BOLD}About{R}");
-    println!("  Unified sovereign package keeper for SmechOS.");
-    println!("  Minimal dependencies: real YAML parsing (yaml-rust2), everything else is std.");
-    println!("  PackageKit backend included: works with Plasma Discover and");
-    println!("  any other PackageKit-aware frontend out of the box.");
-    println!("  Build orchestration via spk-compile (Project SmechDeployV2).");
-    println!();
+fn print_version() {
+    println!("spk {VERSION}");
+    println!("Smech Package Keeper");
+    println!("Smech Labs (lead: Smech); assisted by Gemini and Claude. MIT license.");
+    println!("Dependency solver: libsolv. PackageKit backend included.");
+    println!("Source: https://github.com/Smech-Labs/spk");
+    println!("Docs: {DOCS_URL}/smechos.html#spk");
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -1557,10 +1173,21 @@ fn run_hook_script(control_dir: &str, name: &str) {
         return;
     }
     let _ = Command::new("chmod").args(["+x", &path]).status();
-    match Command::new("sh").arg(&path).status() {
-        Ok(s) if s.success() => {}
-        _ => println!("{YELLOW}[spk] Warning: {name} script did not exit cleanly.{R}"),
-    }
+    let mut cmd=Command::new("sh");
+    cmd.arg(&path);
+    let success = if QUIET_TRANSACTION.with(|q| q.get()) {
+        match cmd.output() {
+            Ok(result) => {
+                if !result.stdout.is_empty() { eprint!("\n{}", String::from_utf8_lossy(&result.stdout)); }
+                if !result.stderr.is_empty() { eprint!("\n{}", String::from_utf8_lossy(&result.stderr)); }
+                result.status.success()
+            }
+            Err(_) => false,
+        }
+    } else {
+        cmd.status().is_ok_and(|s| s.success())
+    };
+    if !success { eprintln!("[spk] Warning: {name} script did not exit cleanly."); }
 }
 
 /// The exact bytes a converter tool signs -- must stay byte-for-byte
@@ -1663,43 +1290,29 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
 /// both the repo-fetch path (fetch_and_install downloads to a temp file,
 /// then calls this) and `spk install --local-package` (calls this
 /// directly on the caller-given path, no fetch involved).
-fn install_spkg_file(spkg_path: &str, root: &str) -> bool {
-    install_spkg_file_inner(spkg_path, root, &mut Vec::new())
-}
-
-fn install_spkg_file_inner(spkg_path: &str, root: &str, resolving: &mut Vec<String>) -> bool {
-    // Keyed by more than just the process ID: dependency resolution calls
-    // this function recursively WITHIN the same process (installing a
-    // package's dependency mid-install of that package), and a
-    // process-ID-only path collided between the outer and inner call --
-    // confirmed the hard way: the inner call's cleanup deleted the outer
-    // call's still-in-use staging dir out from under it. A monotonic
-    // per-call counter guarantees every nested call gets its own directory
-    // regardless of how deep the recursion goes.
-    static STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let stage_id = STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let stage = format!("/tmp/spk-spkg-stage-{}-{stage_id}", std::process::id());
-    let _ = fs::remove_dir_all(&stage);
-    if fs::create_dir_all(&stage).is_err() {
-        println!("{RED}[spk] Failed to create staging dir {stage}.{R}");
+fn install_spkg_file(spkg_path: &str, root: &str, stage: &Path) -> bool {
+    let Some(stage) = stage.to_str() else { return false; };
+    let quiet = QUIET_TRANSACTION.with(|q| q.get());
+    if fs::create_dir_all(stage).is_err() {
+        eprintln!("{RED}[spk] Failed to create staging dir {stage}.{R}");
         return false;
     }
     let outer_ok = Command::new("tar")
-        .args(["-xf", spkg_path, "-C", &stage])
+        .args(["-xf", spkg_path, "-C", stage, "control.tar.xz", "data.tar.xz"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if !outer_ok {
-        println!("{RED}[spk] Failed to open {spkg_path} (not a valid .spkg?).{R}");
-        let _ = fs::remove_dir_all(&stage);
+        eprintln!("{RED}[spk] Failed to open {spkg_path} (not a valid .spkg?).{R}");
+        let _ = fs::remove_dir_all(stage);
         return false;
     }
 
     let control_tar = format!("{stage}/control.tar.xz");
     let data_tar = format!("{stage}/data.tar.xz");
     if !Path::new(&control_tar).exists() || !Path::new(&data_tar).exists() {
-        println!("{RED}[spk] {spkg_path} is missing control.tar.xz or data.tar.xz -- not a valid .spkg.{R}");
-        let _ = fs::remove_dir_all(&stage);
+        eprintln!("{RED}[spk] {spkg_path} is missing control.tar.xz or data.tar.xz -- not a valid .spkg.{R}");
+        let _ = fs::remove_dir_all(stage);
         return false;
     }
 
@@ -1711,8 +1324,8 @@ fn install_spkg_file_inner(spkg_path: &str, root: &str, resolving: &mut Vec<Stri
         .map(|s| s.success())
         .unwrap_or(false);
     if !control_ok {
-        println!("{RED}[spk] Failed to extract control.tar.xz from {spkg_path}.{R}");
-        let _ = fs::remove_dir_all(&stage);
+        eprintln!("{RED}[spk] Failed to extract control.tar.xz from {spkg_path}.{R}");
+        let _ = fs::remove_dir_all(stage);
         return false;
     }
 
@@ -1720,25 +1333,25 @@ fn install_spkg_file_inner(spkg_path: &str, root: &str, resolving: &mut Vec<Stri
         fs::read_to_string(format!("{control_dir}/control")).unwrap_or_default();
     let meta = parse_control(&control_text);
     if meta.name.is_empty() {
-        println!("{RED}[spk] {spkg_path}'s control file has no 'name' field -- refusing to install.{R}");
-        let _ = fs::remove_dir_all(&stage);
+        eprintln!("{RED}[spk] {spkg_path}'s control file has no 'name' field -- refusing to install.{R}");
+        let _ = fs::remove_dir_all(stage);
         return false;
     }
 
-    println!("{BOLD}[spk] {} {} ({}){R}", meta.name, meta.version, meta.architecture);
-    if !meta.description.is_empty() {
+    if !quiet { println!("{BOLD}[spk] {} {} ({}){R}", meta.name, meta.version, meta.architecture); }
+    if !quiet && !meta.description.is_empty() {
         println!("  {}", meta.description);
     }
 
     if is_apt_package(&meta.name) {
-        println!(
+        eprintln!(
             "{RED}[spk] Refusing to install {}: '~apt~' packages are apt2spk-converted \
              .deb payloads meant for spk-d (SPK on Debian) -- they assume a real Debian \
              host's shared libraries are already present, which SmechOS doesn't provide. \
              Install this with spk-d instead.{R}",
             meta.name
         );
-        let _ = fs::remove_dir_all(&stage);
+        let _ = fs::remove_dir_all(stage);
         return false;
     }
 
@@ -1755,40 +1368,32 @@ fn install_spkg_file_inner(spkg_path: &str, root: &str, resolving: &mut Vec<Stri
     if is_nix_package(&meta.name) {
         let sig_path = format!("{control_dir}/signature");
         let Ok(sig_b64) = fs::read_to_string(&sig_path) else {
-            println!(
+            eprintln!(
                 "{RED}[spk] Refusing to install {}: no 'signature' file -- every ~nix~ \
                  package must be signed by nix2spk. This package may be a forged/retagged \
                  payload, not a real nix2spk output.{R}",
                 meta.name
             );
-            let _ = fs::remove_dir_all(&stage);
+            let _ = fs::remove_dir_all(stage);
             return false;
         };
         let Some(data_sha256) = sha256_of_file(&data_tar) else {
-            println!("{RED}[spk] Refusing to install {}: failed to hash data.tar.xz.{R}", meta.name);
-            let _ = fs::remove_dir_all(&stage);
+            eprintln!("{RED}[spk] Refusing to install {}: failed to hash data.tar.xz.{R}", meta.name);
+            let _ = fs::remove_dir_all(stage);
             return false;
         };
         let message = signing_message_for(&meta.name, &meta.version, &meta.architecture, &data_sha256);
         if !verify_signature(NIX2SPK_PUBKEY, &message, &sig_b64) {
-            println!(
+            eprintln!(
                 "{RED}[spk] Refusing to install {}: signature verification failed -- this \
                  package's control fields or payload don't match what nix2spk actually signed. \
                  Refusing rather than risk installing a tampered or forged package.{R}",
                 meta.name
             );
-            let _ = fs::remove_dir_all(&stage);
+            let _ = fs::remove_dir_all(stage);
             return false;
         }
-        println!("{GREEN}[spk] Signature verified (nix2spk).{R}");
-    }
-
-    if !meta.depends.is_empty() {
-        println!("  {YELLOW}depends:{R} {}", meta.depends);
-        if !resolve_dependencies(&meta.depends, root, resolving) {
-            let _ = fs::remove_dir_all(&stage);
-            return false;
-        }
+        if !quiet { println!("{GREEN}[spk] Signature verified (nix2spk).{R}"); }
     }
 
     if is_nix_package(&meta.name) {
@@ -1817,33 +1422,26 @@ fn install_spkg_file_inner(spkg_path: &str, root: &str, resolving: &mut Vec<Stri
                 continue;
             }
             if other_pkg.files.iter().any(|of| of == f) {
-                println!(
+                eprintln!(
                     "{RED}[spk] Refusing to install {}: file '{}' is already owned by installed package '{}'.{R}",
                     meta.name, f, other_pkg.name
                 );
-                let _ = fs::remove_dir_all(&stage);
+                let _ = fs::remove_dir_all(stage);
                 return false;
             }
         }
     }
 
-    if is_installed(root, &meta.name) {
-        println!("{YELLOW}[spk] {} is already installed -- reinstalling/upgrading over it.{R}", meta.name);
+    if !quiet && is_installed(root, &meta.name) {
+        eprintln!("{YELLOW}[spk] {} is already installed -- reinstalling/upgrading over it.{R}", meta.name);
     }
 
     run_hook_script(&control_dir, "preinst");
 
     let _ = fs::create_dir_all(root);
-    println!("{CYAN}[spk] Extracting {} into {root}...{R}", meta.name);
-    let extract = format!("tar -xf '{data_tar}' -C '{root}'");
-    let result = if is_root() {
-        Command::new("sh").arg("-c").arg(&extract).status()
-    } else {
-        Command::new("sudo")
-            .args(["-S", "sh", "-c", &extract])
-            .stdin(Stdio::inherit())
-            .status()
-    };
+    if !quiet { println!("{CYAN}[spk] Extracting {} into {root}...{R}", meta.name); }
+    let mut command = if is_root() { Command::new("tar") } else { let mut c = Command::new("sudo"); c.args(["-S", "tar"]); c };
+    let result = command.args(["-xf", &data_tar, "-C", root]).status();
 
     let ok = matches!(result, Ok(s) if s.success());
     if ok {
@@ -1856,7 +1454,7 @@ fn install_spkg_file_inner(spkg_path: &str, root: &str, resolving: &mut Vec<Stri
         // the shared helper, so both agree on what this package owns.
         let files = tar_member_files(&data_tar);
         if !write_installed_record(root, &meta, &files) {
-            println!(
+            eprintln!(
                 "{YELLOW}[spk] Warning: {} installed, but failed to write its record to \
                  {INSTALLED_DB_DIR} -- 'spk remove {}' won't know about it later.{R}",
                 meta.name, meta.name
@@ -1873,11 +1471,11 @@ fn install_spkg_file_inner(spkg_path: &str, root: &str, resolving: &mut Vec<Stri
                 }
             }
         }
-        println!("{GREEN}[spk] {} installed.{R}", meta.name);
+        if !quiet { println!("{GREEN}[spk] {} installed.{R}", meta.name); }
     } else {
-        println!("{RED}[spk] Failed to extract data.tar.xz from {spkg_path}.{R}");
+        eprintln!("{RED}[spk] Failed to extract data.tar.xz from {spkg_path}.{R}");
     }
-    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_dir_all(stage);
     ok
 }
 
@@ -1944,6 +1542,7 @@ fn ensure_root_dir(path: &str) -> bool {
 // OTHER package's file list before deleting anything, so a file two
 // packages both ship is never removed out from under the other one).
 
+#[derive(PartialEq, Eq)]
 struct InstalledPkg {
     name: String,
     version: String,
@@ -1954,9 +1553,7 @@ struct InstalledPkg {
 }
 
 /// The installed-db directory lives under `root` itself, not always the
-/// host's absolute /var/lib/spk/installed -- a scratch root being
-/// assembled by `create-live-image` needs its OWN db (so the resulting
-/// image boots with a real record of what's on it), and even an
+/// host's absolute /var/lib/spk/installed -- a scratch root being assembled needs its own database, and even an
 /// ordinary `/mnt/smechos` install target should track installs there,
 /// not silently in the host's own db. root="/" (the ordinary case)
 /// collapses back to the plain absolute path.
@@ -2052,62 +1649,19 @@ fn write_installed_record(root: &str, meta: &ControlMeta, files: &[String]) -> b
     write_root_file(&installed_db_path(root, &meta.name), &out)
 }
 
-/// Parse a `depends:` field into plain package names, stripping any
-/// version-constraint annotation in parentheses (e.g. "qt6-base (>= 6.10.0)"
-/// -> "qt6-base"). The constraint itself isn't enforced yet -- only
-/// presence/absence of the dependency by name -- see README for why that's
-/// an acceptable v1 scope (spk has no version-comparison logic anywhere
-/// else either).
+/// First alternative of each dependency group for legacy display helpers.
+/// Transactions use libsolv and all alternatives instead.
 fn parse_depends(depends: &str) -> Vec<String> {
     depends
         .split(',')
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        // Fallback (no index.meta) can't choose between alternatives: take the first.
         .map(|s| s.split('|').next().unwrap_or(s))
         .map(|s| s.split('(').next().unwrap_or(s).trim().to_string())
         .collect()
 }
 
 /// Passed in `resolving` when the solver has already ordered the install, so
-/// the per-package fallback resolver must not re-resolve (or reject cycles).
-const SOLVED_MARKER: &str = "*solved*";
-
-/// Recursively install whatever `depends` names aren't already installed,
-/// before the package that declared them. `resolving` is the current
-/// dependency chain (for cycle detection, not just "already handled" --
-/// an already-installed dependency is skipped entirely, never added
-/// here).
-fn resolve_dependencies(depends: &str, root: &str, resolving: &mut Vec<String>) -> bool {
-    if resolving.iter().any(|r| r == SOLVED_MARKER) {
-        return true;
-    }
-    for dep in parse_depends(depends) {
-        if is_installed(root, &dep) {
-            continue;
-        }
-        if resolving.contains(&dep) {
-            println!(
-                "{RED}[spk] Dependency cycle detected involving '{dep}' -- refusing to continue.{R}"
-            );
-            return false;
-        }
-        println!("{CYAN}[spk] Resolving dependency: {dep}{R}");
-        resolving.push(dep.clone());
-        let ok = fetch_and_install_inner(&dep, root, resolving);
-        resolving.pop();
-        if !ok {
-            println!("{RED}[spk] Failed to install dependency '{dep}'.{R}");
-            return false;
-        }
-    }
-    true
-}
-
-/// A bare `spk install` argument that looks like a filesystem path rather
-/// than a repo package name -- used to reject that form outright instead
-/// of silently auto-detecting it. See cmd_install's caller in main() for
-/// the actual message; this only decides whether to trigger it.
 fn looks_like_local_path(s: &str) -> bool {
     s.contains('/') || s.starts_with('.') || s.starts_with('~')
         || s.ends_with(".spkg") || s.ends_with(".tar.xz")
@@ -2153,7 +1707,7 @@ fn tar_member_files(data_tar: &str) -> Vec<String> {
         // (and remove's deletion logic) only cares about files it alone
         // would delete/claim.
         .filter(|l| !l.trim().is_empty() && *l != "." && !l.ends_with('/'))
-        // A data.tar.xz built by archiving "." (as `spk compile` does)
+        // A data.tar.xz built by archiving "."
         // lists members as "./usr/bin/foo"; one built from an explicit
         // file list has no such prefix. Normalize both to the same form.
         .map(|l| l.trim_start_matches("./").to_string())
@@ -2162,98 +1716,12 @@ fn tar_member_files(data_tar: &str) -> Vec<String> {
 
 // ── Package install ───────────────────────────────────────────────────────────
 
-fn fetch_and_install(pkg: &str, root: &str) -> bool {
-    fetch_and_install_inner(pkg, root, &mut Vec::new())
-}
-
-fn fetch_and_install_inner(pkg: &str, root: &str, resolving: &mut Vec<String>) -> bool {
-    // Prefer the new .spkg format.
-    let spkg_tmp = format!("/tmp/spk-{pkg}.spkg");
-    println!("{CYAN}[spk] Fetching {pkg}...{R}");
-    if fetch_package_ext(pkg, "spkg", &spkg_tmp) {
-        let ok = install_spkg_file_inner(&spkg_tmp, root, resolving);
-        let _ = fs::remove_file(&spkg_tmp);
-        return ok;
-    }
-    let _ = fs::remove_file(&spkg_tmp);
-    if TRUST_REFUSED.with(|f| f.get()) {
-        // A signed repo was refused (bad signature, hash mismatch, ...). Trying the
-        // legacy format or another repo would be a downgrade, so stop here.
-        println!("{RED}[spk] Not trying any other format or repo for {pkg}.{R}");
-        return false;
-    }
-
-    // Legacy bare .tar.xz fallback for repos that haven't migrated to
-    // .spkg yet -- kept deliberately during the transition rather than a
-    // hard cutover, so an operator's existing repo doesn't break outright.
-    let tmp = format!("/tmp/spk-{pkg}.tar.xz");
-    println!("{YELLOW}[spk] No {pkg}.spkg found -- trying legacy {pkg}.tar.xz...{R}");
-    if !fetch_package_ext(pkg, "tar.xz", &tmp) {
-        println!("{RED}[spk] Failed to download {pkg} -- package may not exist on any configured repo, or network is unreachable.{R}");
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-
-    let _ = fs::create_dir_all(root);
-
-    // Grab the member list before extracting -- same reasoning as the
-    // .spkg path: it's the precise record of what's about to land on
-    // disk. Legacy bundles carry no control/depends metadata at all, so
-    // this record is minimal (no version, no depends), but it's still
-    // enough for `spk remove` to know what to delete later.
-    let legacy_files: Vec<String> = Command::new("tar")
-        .args(["-tf", &tmp])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
-        .lines()
-        // Directories excluded outright, not just slash-stripped -- see
-        // the .spkg path's identical filter above for why.
-        .filter(|l| !l.trim().is_empty() && *l != "." && !l.ends_with('/'))
-        .map(|l| l.trim_start_matches("./").to_string())
-        .collect();
-
-    println!("{CYAN}[spk] Extracting {pkg} into {root}...{R}");
-    let extract = format!("tar -xf '{tmp}' -C '{root}'");
-    let result = if is_root() {
-        Command::new("sh").arg("-c").arg(&extract).status()
-    } else {
-        Command::new("sudo")
-            .args(["-S", "sh", "-c", &extract])
-            .stdin(Stdio::inherit())
-            .status()
-    };
-    let _ = fs::remove_file(&tmp);
-
-    match result {
-        Ok(s) if s.success() => {
-            let legacy_meta = ControlMeta {
-                name: pkg.to_string(),
-                version: "unknown (legacy .tar.xz, no metadata)".to_string(),
-                architecture: "x86_64".to_string(),
-                depends: String::new(),
-                description: String::new(),
-                provides: String::new(),
-                conflicts: String::new(),
-            };
-            write_installed_record(root, &legacy_meta, &legacy_files);
-            println!("{GREEN}[spk] {pkg} installed.{R}");
-            true
-        }
-        _ => {
-            println!("{RED}[spk] Failed to extract {pkg}.{R}");
-            false
-        }
-    }
-}
-
 /// libsolv, the dependency solver behind DNF, is spk's solver and a hard
 /// dependency (libsolv.so at run time, libsolv-dev to build). It picks the
-/// package set; the in-tree resolver's ordering then puts dependencies first.
+/// package set; shared plan ordering then puts dependencies first.
 /// Hand-written FFI on purpose: spk has no crate dependencies besides yaml-rust2.
 mod libsolv_backend {
-    use super::resolver::{Dep, Op, Pkg, SolveError, Solver, Universe};
+    use super::resolver::{Dep, Op, Pkg, SolveError, Universe};
     use std::collections::HashMap;
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_void};
@@ -2439,20 +1907,22 @@ mod libsolv_backend {
         let mut chosen: Vec<Pkg> = Vec::new();
         for line in text.lines() {
             let mut it = line.split_whitespace();
-            match (it.next(), it.next()) {
-                (Some("install"), Some(id)) | (Some("upgrade"), Some(id)) => {
-                    let key = id.rsplit_once('@').map(|(a, _)| a).unwrap_or(id);
-                    if let Some(p) = by_id.get(key) {
-                        chosen.push((*p).clone());
-                    }
+            let action = match it.next() { Some(action) => action, None => continue };
+            let id = match action {
+                "install" => it.next(),
+                // A replacement names the old installed solvable first.
+                "upgrade" | "reinstall" | "change" => it.nth(1),
+                "erase" | "downgrade" | "obsolete" => {
+                    return Err(SolveError::Unsatisfiable(format!("Unsupported libsolv transaction: {line}")));
                 }
-                (Some("erase"), Some(id)) => {
-                    return Err(SolveError::Unsatisfiable(format!("libsolv would remove {id}, which spk never does")));
-                }
-                _ => {}
-            }
+                _ => return Err(SolveError::Unsatisfiable(format!("Unrecognized libsolv transaction: {line}"))),
+            };
+            let key = id.and_then(|id| id.strip_suffix("@available"));
+            let entry = key.and_then(|key| by_id.get(key)).ok_or_else(||
+                SolveError::Unsatisfiable(format!("Unknown candidate in libsolv transaction: {line}")))?;
+            chosen.push((*entry).clone());
         }
-        Ok(Solver::order_packages(&chosen))
+        Ok(super::resolver::order_packages(&chosen))
     }
 
     #[cfg(test)]
@@ -2508,64 +1978,23 @@ mod libsolv_backend {
             assert!(matches!(r, Err(SolveError::NotFound(_))), "{:?}", r.map(|v| v.len()));
         }
 
-        #[test]
-        fn agrees_with_the_builtin_solver() {
-            let u = uni(
-                vec![p("a", "1-1", "b, c (>= 2)"), p("b", "1-1", "c"), p("c", "2.1-1", ""), p("c", "1.0-1", "")],
-                vec![],
-            );
-            let mine = names(solve(&u, &want("a")));
-            let theirs: Vec<String> = Solver::new(&u).solve(&want("a")).unwrap().into_iter().map(|p| p.name).collect();
-            assert_eq!(mine, theirs);
-        }
     }
 }
 
-/// Pick the solver. libsolv is the default. SPK_SOLVER=builtin uses the older
-/// in-tree solver; SPK_SOLVER=compare runs both, reports differences on stderr
-/// and uses libsolv's answer. If libsolv itself fails to start (it could not
-/// load the package list, which says nothing about the dependencies), the
-/// in-tree solver answers so installs keep working.
-fn solve_with_backend(
-    uni: &resolver::Universe,
-    req: &[Vec<resolver::Dep>],
-) -> Result<Vec<resolver::Pkg>, resolver::SolveError> {
-    let builtin = || resolver::Solver::new(uni).solve(req);
-    match std::env::var("SPK_SOLVER").as_deref() {
-        Ok("builtin") => builtin(),
-        Ok("compare") => {
-            let b = libsolv_backend::solve(uni, req);
-            let a = builtin();
-            let names = |r: &Result<Vec<resolver::Pkg>, resolver::SolveError>| -> Option<Vec<String>> {
-                r.as_ref().ok().map(|v| v.iter().map(|p| format!("{} {}", p.name, p.version)).collect())
-            };
-            if names(&a) != names(&b) {
-                eprintln!("[spk] solver mismatch: built-in={:?} libsolv={:?}", names(&a), names(&b));
-            }
-            b
-        }
-        _ => match libsolv_backend::solve(uni, req) {
-            Err(resolver::SolveError::Unsatisfiable(m)) if m.starts_with("libsolv:") => {
-                eprintln!("[spk] {m}; using the built-in solver");
-                builtin()
-            }
-            r => r,
-        },
-    }
+// libsolv is the only dependency solver, even if it returns an error.
+fn solve_with_backend(uni: &resolver::Universe, req: &[Vec<resolver::Dep>]) -> Result<Vec<resolver::Pkg>, resolver::SolveError> {
+    libsolv_backend::solve(uni, req)
 }
 
-/// Candidate packages from the `index.meta` of every *trusted* repo. None when
-/// no trusted repo publishes one, in which case spk falls back to the older
-/// per-package resolver. Untrusted repos are deliberately not consulted: the
-/// plan must only name packages that fetch_package_ext will fetch from a
-/// trusted repo.
+/// Read candidate metadata from usable trusted-tier repositories. Repositories
+/// marked untrusted are not used by the transaction solver.
 fn fetch_index_meta() -> Result<Option<Vec<resolver::Pkg>>, String> {
     let mut all: Vec<resolver::Pkg> = Vec::new();
     for repo in load_repos().iter().filter(|r| r.priority < 100) {
         match trust_of(repo) {
             Ok(_) => {}
             Err(TrustError::Disallowed(m)) => {
-                println!("{YELLOW}[spk] Skipping: {m}{R}");
+                eprintln!("{YELLOW}[spk] Skipping: {m}{R}");
                 continue;
             }
             Err(TrustError::Broken(m)) => return Err(format!("repo '{}' is misconfigured: {m}", repo.name)),
@@ -2587,16 +2016,9 @@ fn fetch_index_meta() -> Result<Option<Vec<resolver::Pkg>>, String> {
     Ok(if all.is_empty() { None } else { Some(all) })
 }
 
-/// Solve `request` against the repo metadata and the installed set.
-/// None = no usable metadata (or the request isn't in it): use the fallback.
+/// Solve a read-only request against the repo metadata and the installed set.
 fn plan_install(request: &str, root: &str) -> Option<Result<Vec<resolver::Pkg>, String>> {
-    if env::var("SPK_NO_SOLVER").is_ok()
-        || looks_like_local_path(request)
-        || is_nix_package(request)
-        || is_apt_package(request)
-    {
-        return None;
-    }
+    if !transaction::valid_name(request) || looks_like_local_path(request) || is_apt_package(request) { return Some(Err(format!("Invalid package name: {request}"))); }
     let dep = resolver::parse_dep(request)?;
     let available = match fetch_index_meta() {
         Ok(Some(a)) => a,
@@ -2611,21 +2033,10 @@ fn plan_install(request: &str, root: &str) -> Option<Result<Vec<resolver::Pkg>, 
     let uni = resolver::Universe { available, installed };
     match solve_with_backend(&uni, &[vec![dep]]) {
         Ok(plan) => Some(Ok(plan)),
-        Err(resolver::SolveError::NotFound(_)) => None,
         Err(e) => Some(Err(e.message())),
     }
 }
 
-fn describe_plan(plan: &[resolver::Pkg]) -> String {
-    plan.iter()
-        .map(|p| format!("{} {}", p.name, p.version))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// `spk repo-status`: for every configured repo, say whether it is signed and
-/// whether its index verifies right now. Exit status 1 if any repo that has a
-/// key fails verification.
 fn cmd_repo_status() {
     let mut bad = false;
     for repo in load_repos() {
@@ -2702,67 +2113,9 @@ fn cmd_solve(request: &str, porcelain: bool) {
         }
         None => {
             println!("{YELLOW}[spk] No dependency metadata (index.meta) available for {request}; \
-                      install would use the basic per-package resolver.{R}");
+                      installation requires an index.{R}");
         }
     }
-}
-
-fn cmd_install(pkg: &str) {
-    println!("{BOLD}[spk] Installing: {pkg}{R}");
-    let root = target_root();
-    match plan_install(pkg, root) {
-        Some(Err(msg)) => {
-            println!("{RED}{BOLD}[spk] Cannot resolve dependencies for {pkg}: {msg}{R}");
-            println!("{YELLOW}[spk] Set SPK_NO_SOLVER=1 to skip the solver and use the basic resolver.{R}");
-            exit(1);
-        }
-        Some(Ok(plan)) if !plan.is_empty() => {
-            println!("{CYAN}[spk] Resolved {} package(s): {}{R}", plan.len(), describe_plan(&plan));
-            PLANNED.with(|m| {
-                let mut m = m.borrow_mut();
-                m.clear();
-                for p in &plan {
-                    if !p.repo.is_empty() {
-                        m.insert(p.name.clone(), (p.repo.clone(), p.version.clone()));
-                    }
-                }
-            });
-            let before: std::collections::HashSet<String> = list_installed_names(root).into_iter().collect();
-            for p in &plan {
-                let mut marker = vec![SOLVED_MARKER.to_string()];
-                if !fetch_and_install_inner(&p.name, root, &mut marker) {
-                    println!("{RED}{BOLD}[spk] Installation failed for {} (needed by {pkg}).{R}", p.name);
-                    exit(1);
-                }
-            }
-            for p in &plan {
-                if p.name == pkg {
-                    set_auto_mark(root, &p.name, false);
-                } else if !before.contains(&p.name) {
-                    set_auto_mark(root, &p.name, true);
-                }
-            }
-            log_history(root, "install", &describe_plan(&plan));
-            println!("{GREEN}{BOLD}[spk] {pkg} installed successfully.{R}");
-            return;
-        }
-        // Empty plan (already installed, so reinstall as before) or no metadata:
-        _ => {}
-    }
-    let before_fb: std::collections::HashSet<String> = list_installed_names(target_root()).into_iter().collect();
-    if !fetch_and_install(pkg, target_root()) {
-        println!("{RED}{BOLD}[spk] Installation failed for {pkg}.{R}");
-        exit(1);
-    }
-    for n in list_installed_names(target_root()) {
-        if n == pkg {
-            set_auto_mark(target_root(), &n, false);
-        } else if !before_fb.contains(&n) {
-            set_auto_mark(target_root(), &n, true);
-        }
-    }
-    log_history(target_root(), "install", pkg);
-    println!("{GREEN}{BOLD}[spk] {pkg} installed successfully.{R}");
 }
 
 fn cmd_depends(name: &str) {
@@ -2804,120 +2157,36 @@ fn find_dependents(root: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-fn cmd_remove(name: &str, force: bool, yes: bool) {
-    let root = target_root();
-    let pkg = match read_installed(root, name) {
-        Some(p) => p,
-        None => {
-            println!(
-                "{RED}[spk] '{name}' is not installed (no record at {}).{R}",
-                installed_db_path(root, name)
-            );
-            exit(1);
-        }
+fn remove_one(name: &str, root: &str) -> Result<(), String> {
+    let pkg = read_installed(root, name).ok_or_else(||format!("{name} is no longer installed"))?;
+    let other_owned: std::collections::HashSet<_> = all_records(root).into_iter()
+        .filter(|p|p.name != name).flat_map(|p|p.files).collect();
+    let owned_path = |f: &str| {
+        let p=Path::new(f);
+        !p.is_absolute() && !p.as_os_str().is_empty()
+            && !p.components().any(|c| c == std::path::Component::ParentDir)
     };
-
-    let dependents = find_dependents(root, name);
-    if !dependents.is_empty() {
-        if !force {
-            println!(
-                "{RED}[spk] Refusing to remove '{name}': still required by: {}{R}",
-                dependents.join(", ")
-            );
-            println!("  Use --force to remove anyway (may break those packages).");
-            exit(1);
+    if let Some(f) = pkg.files.iter().find(|f|!owned_path(f)) { return Err(format!("Unsafe owned path in {name}: {f:?}")); }
+    for hook in ["prerm", "postrm"] {
+        if hook == "postrm" {
+            for f in pkg.files.iter().filter(|f|!other_owned.contains(*f)) {
+                remove_root_file(&format!("{}/{f}",root.trim_end_matches('/')));
+            }
         }
-        println!(
-            "{YELLOW}{BOLD}[spk] WARNING: '{name}' is still required by: {} -- removing anyway (--force).{R}",
-            dependents.join(", ")
-        );
-    }
-
-    // Shared-file safety: a file is only actually deleted if NO other
-    // installed package's own record also lists it. This is the one
-    // place a mistake is genuinely destructive (deleting a shared
-    // library out from under an unrelated package), so it's checked
-    // fresh against every other installed record here rather than
-    // trusted from anywhere else.
-    let mut other_owned: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for other in list_installed_names(root) {
-        if other == name {
-            continue;
+        let path = format!("{}.{hook}",installed_db_path(root,name));
+        if Path::new(&path).exists() && !Command::new("sh").arg(&path).status().is_ok_and(|s|s.success()) {
+            eprintln!("[spk] Warning: {hook} script for {name} did not exit cleanly.");
         }
-        if let Some(p) = read_installed(root, &other) {
-            other_owned.extend(p.files);
-        }
-    }
-    let to_delete: Vec<&String> = pkg.files.iter().filter(|f| !other_owned.contains(*f)).collect();
-    let kept: Vec<&String> = pkg.files.iter().filter(|f| other_owned.contains(*f)).collect();
-
-    println!("{BOLD}[spk] Removing: {} {}{R}", pkg.name, pkg.version);
-    println!("  {} file(s) will be deleted.", to_delete.len());
-    if !kept.is_empty() {
-        println!(
-            "  {YELLOW}{} file(s) kept -- still owned by another installed package.{R}",
-            kept.len()
-        );
-    }
-
-    if !yes {
-        print!("  Proceed? [y/N] ");
-        let _ = std::io::stdout().flush();
-        let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
-        if answer.trim().to_lowercase() != "y" {
-            println!("{YELLOW}[spk] Aborted -- nothing removed.{R}");
-            exit(0);
-        }
-    }
-
-    let prerm_path = format!("{}.prerm", installed_db_path(root, name));
-    if Path::new(&prerm_path).exists() {
-        let _ = Command::new("chmod").args(["+x", &prerm_path]).status();
-        match Command::new("sh").arg(&prerm_path).status() {
-            Ok(s) if s.success() => {}
-            _ => println!("{YELLOW}[spk] Warning: prerm script did not exit cleanly.{R}"),
-        }
-    }
-
-    for f in &to_delete {
-        let path = format!("{}/{}", root.trim_end_matches('/'), f);
         remove_root_file(&path);
     }
-
-    let postrm_path = format!("{}.postrm", installed_db_path(root, name));
-    if Path::new(&postrm_path).exists() {
-        let _ = Command::new("chmod").args(["+x", &postrm_path]).status();
-        match Command::new("sh").arg(&postrm_path).status() {
-            Ok(s) if s.success() => {}
-            _ => println!("{YELLOW}[spk] Warning: postrm script did not exit cleanly.{R}"),
-        }
-    }
-
-    remove_root_file(&prerm_path);
-    remove_root_file(&postrm_path);
-    remove_root_file(&installed_db_path(root, name));
-    set_auto_mark(root, name, false);
-    log_history(root, "remove", &format!("{} {}", pkg.name, pkg.version));
-    println!("{GREEN}[spk] {} removed.{R}", pkg.name);
+    let record=installed_db_path(root,name);
+    remove_root_file(&record);
+    if Path::new(&record).exists() {return Err(format!("Could not remove installed record for {name}"));}
+    set_auto_mark(root,name,false);
+    log_history(root,"remove",&format!("{} {}",pkg.name,pkg.version));
+    Ok(())
 }
 
-fn cmd_install_local(path: &str) {
-    if !Path::new(path).exists() {
-        println!("{RED}[spk] Error: '{path}' does not exist.{R}");
-        exit(1);
-    }
-    if !install_spkg_file(path, target_root()) {
-        println!("{RED}{BOLD}[spk] Local package installation failed.{R}");
-        exit(1);
-    }
-}
-
-/// Point `spk install <name>` (the ordinary, no-flag form) at a local
-/// directory of .spkg files too, by adding it to spk-repo-conf.yaml as a
-/// `file://` repo entry at the highest priority. Reuses fetch_package_ext
-/// verbatim -- curl already speaks file:// -- so this needed no new fetch
-/// code, just a config-writing subcommand.
 fn cmd_local_package_repo(folder: &str) {
     let abs = match fs::canonicalize(folder) {
         Ok(p) => p,
@@ -2965,27 +2234,6 @@ fn cmd_local_package_repo(folder: &str) {
         println!("  'spk install <name>' will check this folder first (priority 1).");
     } else {
         println!("{RED}[spk] Failed to write {REPO_CONF_PATH}.{R}");
-        exit(1);
-    }
-}
-
-fn cmd_system_upgrade() {
-    println!("{BOLD}{MAGENTA}[spk] System upgrade starting...{R}");
-
-    let mut failures: Vec<String> = Vec::new();
-
-    let root = target_root();
-    for (i, pkg) in SMECHOS_PACKAGES.iter().enumerate() {
-        println!("{BOLD}[{}/{}] Re-fetching {pkg}...{R}", i + 1, SMECHOS_PACKAGES.len());
-        if !fetch_and_install(pkg, root) {
-            failures.push(pkg.to_string());
-        }
-    }
-
-    if failures.is_empty() {
-        println!("{GREEN}{BOLD}[spk] System upgrade complete. Sovereignty verified.{R}");
-    } else {
-        println!("{YELLOW}{BOLD}[spk] Upgrade complete with failures: {failures:?}{R}");
         exit(1);
     }
 }
@@ -3416,93 +2664,6 @@ fn prune_dropped_files(root: &str, name: &str, old_files: &[String]) -> usize {
     n
 }
 
-fn cmd_upgrade(args: &[String]) {
-    let root = target_root();
-    let yes = has_flag(args, "--yes", "-y");
-    let dry = has_flag(args, "--dry-run", "-n");
-    let wanted = names_in(args);
-    let held = read_name_set(&spk_state_path(root, "held"));
-    let ups = match find_upgrades(root) {
-        Ok(u) => u,
-        Err(e) => {
-            println!("{RED}[spk] Cannot check for upgrades: {e}{R}");
-            exit(1);
-        }
-    };
-    for w in &wanted {
-        if !is_installed(root, w) {
-            println!("{RED}[spk] '{w}' is not installed.{R}");
-            exit(1);
-        }
-    }
-    let todo: Vec<&Upgrade> = ups
-        .iter()
-        .filter(|u| if wanted.is_empty() { !held.contains(&u.name) } else { wanted.contains(&u.name) })
-        .collect();
-    if todo.is_empty() {
-        println!("{GREEN}[spk] Nothing to upgrade.{R}");
-        return;
-    }
-    println!("{BOLD}[spk] {} package(s) will be upgraded:{R}", todo.len());
-    for u in &todo {
-        println!("  {GREEN}{}{R}  {} -> {}", u.name, u.from, u.to.version);
-    }
-    if dry {
-        return;
-    }
-    if !yes && !confirm("Proceed?") {
-        println!("{YELLOW}[spk] Aborted -- nothing upgraded.{R}");
-        exit(0);
-    }
-    let mut failures = Vec::new();
-    for u in &todo {
-        let old_files = read_installed(root, &u.name).map(|p| p.files).unwrap_or_default();
-        PLANNED.with(|m| {
-            let mut m = m.borrow_mut();
-            m.clear();
-            m.insert(u.name.clone(), (u.to.repo.clone(), u.to.version.clone()));
-        });
-        println!("{BOLD}[spk] Upgrading {} {} -> {}{R}", u.name, u.from, u.to.version);
-        if fetch_and_install_inner(&u.name, root, &mut Vec::new()) {
-            let dropped = prune_dropped_files(root, &u.name, &old_files);
-            if dropped > 0 {
-                println!("  removed {dropped} file(s) the new version no longer ships.");
-            }
-            log_history(root, "upgrade", &format!("{} {} -> {}", u.name, u.from, u.to.version));
-        } else {
-            failures.push(u.name.clone());
-        }
-    }
-    if failures.is_empty() {
-        println!("{GREEN}{BOLD}[spk] Upgrade complete.{R}");
-    } else {
-        println!("{RED}{BOLD}[spk] Upgrade finished with failures: {}{R}", failures.join(", "));
-        exit(1);
-    }
-}
-
-fn cmd_reinstall(names: &[String]) {
-    let root = target_root();
-    if names.is_empty() {
-        println!("{RED}[spk] Error: specify a package.   spk reinstall <pkg>{R}");
-        exit(1);
-    }
-    for n in names {
-        if !is_installed(root, n) {
-            println!("{RED}[spk] '{n}' is not installed; use 'spk install {n}'.{R}");
-            exit(1);
-        }
-        let old_files = read_installed(root, n).map(|p| p.files).unwrap_or_default();
-        if !fetch_and_install_inner(n, root, &mut Vec::new()) {
-            println!("{RED}{BOLD}[spk] Reinstall failed for {n}.{R}");
-            exit(1);
-        }
-        prune_dropped_files(root, n, &old_files);
-        log_history(root, "reinstall", n);
-        println!("{GREEN}[spk] {n} reinstalled.{R}");
-    }
-}
-
 /// Everything reachable from the explicitly installed packages through
 /// `depends` (every alternative that is installed counts as needed).
 fn needed_set(recs: &[InstalledPkg], auto: &BTreeSet<String>) -> std::collections::HashSet<String> {
@@ -3706,7 +2867,10 @@ fn cmd_clean() {
             }
         }
     }
-    println!("{GREEN}[spk] Removed {n} leftover download(s).{R}");
+    match transaction::clean_cache(target_root()) {
+        Ok(m) => println!("{GREEN}[spk] Removed {} leftover download(s).{R}",n+m),
+        Err(e) => finish(Err(e)),
+    }
 }
 
 fn write_repo_conf(repos: &[Repo]) -> bool {
@@ -3803,416 +2967,6 @@ fn cmd_repo(args: &[String]) {
 // grub-mkrescue end up in the installed set. That's not a bug in this
 // command -- it's an accurate reflection of what's published today.
 
-fn fetch_repo_index() -> Option<(String, Vec<String>)> {
-    for repo in load_repos() {
-        match trust_of(&repo) {
-            Ok(Trust::Signed(_)) => {
-                // Names come from the verified index.meta, never from an unsigned index.txt.
-                match verified_index(&repo) {
-                    Ok(vi) => {
-                        let mut names: Vec<String> = vi.latest.keys().cloned().collect();
-                        names.sort();
-                        if !names.is_empty() {
-                            return Some((repo.name.clone(), names));
-                        }
-                    }
-                    Err(IndexError::Unreachable(_)) => {}
-                    Err(IndexError::Untrusted(m)) => {
-                        println!("{RED}{BOLD}[spk] Repo '{}' failed verification: {m}{R}", repo.name);
-                        return None;
-                    }
-                }
-                continue;
-            }
-            Err(TrustError::Disallowed(m)) => {
-                println!("{YELLOW}[spk] Skipping: {m}{R}");
-                continue;
-            }
-            Err(TrustError::Broken(m)) => {
-                println!("{RED}{BOLD}[spk] Repo '{}' is misconfigured: {m}{R}", repo.name);
-                return None;
-            }
-            Ok(Trust::Unsigned) => {}
-        }
-        let idx_tmp = format!("/tmp/spk-index-{}.txt", std::process::id());
-        let url = format!("{}/index.txt", repo.url.trim_end_matches('/'));
-        if !curl_to(&url, &idx_tmp) {
-            let _ = fs::remove_file(&idx_tmp);
-            continue;
-        }
-        let names: Vec<String> = fs::read_to_string(&idx_tmp)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_whitespace().next())
-            .map(|s| s.to_string())
-            .collect();
-        let _ = fs::remove_file(&idx_tmp);
-        if !names.is_empty() {
-            return Some((repo.name.clone(), names));
-        }
-    }
-    None
-}
-
-fn cmd_create_live_image(out_iso: &str, extra_names: &[String]) {
-    let mut names: Vec<String> = Vec::new();
-    match fetch_repo_index() {
-        Some((repo_name, index_names)) => {
-            println!(
-                "{GREEN}[spk] Using package index from repo '{repo_name}' ({} packages).{R}",
-                index_names.len()
-            );
-            names = index_names;
-        }
-        None => {
-            println!(
-                "{YELLOW}[spk] No configured repo has an index.txt.{R}"
-            );
-        }
-    }
-    for n in extra_names {
-        if !names.contains(n) {
-            names.push(n.clone());
-        }
-    }
-    if names.is_empty() {
-        println!("{RED}[spk] No packages to install -- no repo index found and no extra package names given.{R}");
-        println!("  Usage: spk create-live-image <output.iso> [extra-package-name...]");
-        exit(1);
-    }
-
-    let scratch = format!("/tmp/spk-live-image-root-{}", std::process::id());
-    let _ = fs::remove_dir_all(&scratch);
-    if fs::create_dir_all(&scratch).is_err() {
-        println!("{RED}[spk] Failed to create scratch root {scratch}.{R}");
-        exit(1);
-    }
-
-    println!("{BOLD}[spk] Installing {} package(s) into {scratch}...{R}", names.len());
-    let mut failures = Vec::new();
-    for (i, name) in names.iter().enumerate() {
-        println!("{BOLD}[{}/{}] {name}{R}", i + 1, names.len());
-        // Dependency resolution and the installed-db it consults are
-        // both scoped to `scratch` (see installed_db_dir), so the
-        // resulting image itself boots with a real, working spk
-        // database -- not just the files, the package metadata too.
-        if !fetch_and_install_inner(name, &scratch, &mut Vec::new()) {
-            failures.push(name.clone());
-        }
-    }
-    if !failures.is_empty() {
-        println!(
-            "{YELLOW}[spk] {} package(s) failed to install: {}{R}",
-            failures.len(),
-            failures.join(", ")
-        );
-    }
-
-    let vmlinuz = format!("{scratch}/boot/vmlinuz");
-    let initrd = format!("{scratch}/boot/live-initrd.img");
-    let have_boot = Path::new(&vmlinuz).exists() && Path::new(&initrd).exists();
-    if !have_boot {
-        println!(
-            "{YELLOW}[spk] {scratch}/boot/vmlinuz and/or live-initrd.img are not present in \
-             the installed package set -- kernel/firmware/live-initramfs aren't published as \
-             .spkg packages yet. Producing the squashfs only, not a bootable ISO.{R}"
-        );
-    }
-
-    let squashfs_path = format!("{scratch}.squashfs");
-    println!("{CYAN}[spk] Building squashfs...{R}");
-    let squash_ok = Command::new("mksquashfs")
-        .args([scratch.as_str(), squashfs_path.as_str(), "-comp", "xz",
-               "-e", &format!("{scratch}/boot"), "-noappend"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !squash_ok {
-        println!("{RED}[spk] mksquashfs failed.{R}");
-        exit(1);
-    }
-    println!("{GREEN}[spk] squashfs: {squashfs_path}{R}");
-
-    if have_boot {
-        let iso_root = format!("{scratch}-iso-root");
-        let _ = fs::remove_dir_all(&iso_root);
-        let _ = fs::create_dir_all(format!("{iso_root}/boot/grub"));
-        let _ = fs::create_dir_all(format!("{iso_root}/live"));
-        let _ = fs::copy(&vmlinuz, format!("{iso_root}/boot/vmlinuz"));
-        let _ = fs::copy(&initrd, format!("{iso_root}/boot/live-initrd.img"));
-        let _ = fs::rename(&squashfs_path, format!("{iso_root}/live/filesystem.squashfs"));
-        let grub_cfg = "set timeout=10\nset default=0\n\n\
-            menuentry \"SmechOS (from repo image)\" {\n\
-            \x20\x20\x20\x20linux  /boot/vmlinuz boot=live quiet splash loglevel=3\n\
-            \x20\x20\x20\x20initrd /boot/live-initrd.img\n}\n";
-        let _ = fs::write(format!("{iso_root}/boot/grub/grub.cfg"), grub_cfg);
-
-        let grub_mkrescue = format!("{scratch}/usr/bin/grub-mkrescue");
-        let mkrescue_bin = if Path::new(&grub_mkrescue).exists() {
-            grub_mkrescue
-        } else {
-            "grub-mkrescue".to_string()
-        };
-        println!("{CYAN}[spk] Building ISO with {mkrescue_bin}...{R}");
-        let iso_ok = Command::new(&mkrescue_bin)
-            .args(["-o", out_iso, &iso_root, "--", "-volid", "SMECHOS_LIVE"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let _ = fs::remove_dir_all(&iso_root);
-        if iso_ok {
-            println!("{GREEN}{BOLD}[spk] Bootable image: {out_iso}{R}");
-        } else {
-            println!("{RED}[spk] grub-mkrescue failed -- squashfs was still produced at {squashfs_path} before this step moved it into the ISO root.{R}");
-            exit(1);
-        }
-    } else {
-        println!(
-            "{YELLOW}[spk] Done, but no ISO was produced (see above). \
-             Publish kernel/live-initramfs/grub as .spkg packages to close this gap.{R}"
-        );
-    }
-}
-
-// ── Compile (build orchestration) ─────────────────────────────────────────────
-
-fn find_spk_compile() -> Option<String> {
-    let candidates = [
-        "/usr/share/spk/spk-compile.py",
-        "/opt/smechdeploy/spk-compile.py",
-        "spk-compile.py",
-    ];
-    for c in &candidates {
-        if Path::new(c).exists() {
-            return Some(c.to_string());
-        }
-    }
-    None
-}
-
-fn cmd_build_image(args: &[String]) {
-    let script = match find_spk_compile() {
-        Some(s) => s,
-        None => {
-            println!("{RED}[spk] spk-compile.py not found.{R}");
-            println!("  Install it to one of:");
-            println!("    /usr/share/spk/spk-compile.py");
-            println!("    /opt/smechdeploy/spk-compile.py");
-            println!("  Or get spk-compile: https://github.com/Smech-Labs/spk-compile");
-            exit(1);
-        }
-    };
-    println!("{CYAN}[spk] Running build orchestrator: {script}{R}");
-    let status = Command::new("python3")
-        .arg(&script)
-        .args(args)
-        .status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => exit(s.code().unwrap_or(1)),
-        Err(e) => {
-            println!("{RED}[spk] Failed to run spk-compile.py: {e}{R}");
-            exit(1);
-        }
-    }
-}
-
-// ── spk compile: build ONE package's source into a .spkg ────────────────────
-//
-// Not to be confused with `spk build-image`, which forwards to
-// spk-compile.py to build an entire SmechOS image from source -- a
-// different job by an order of magnitude. `compile` here is the verb a
-// package manager actually owns: take a recipe describing how to build and
-// stage one component, run it, and package the result. Pure Rust, no
-// spk-compile.py involved -- same "shell out to real build tools, don't
-// link crates for it" philosophy as the rest of spk.
-
-/// A recipe is the same key:value header as a .spkg control file, followed
-/// by one or more `#--<section>--` marked shell script blocks. Header lines
-/// are parsed with `parse_control`; script content is never scanned for
-/// `key:` pairs, so a build command containing a literal colon can't be
-/// misread as metadata.
-fn parse_recipe(text: &str) -> (ControlMeta, HashMap<String, String>) {
-    let mut header = String::new();
-    let mut sections: HashMap<String, String> = HashMap::new();
-    let mut current: Option<String> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("#--") && trimmed.ends_with("--") && trimmed.len() > 5 {
-            let name = trimmed[3..trimmed.len() - 2].trim().to_lowercase();
-            current = Some(name.clone());
-            sections.entry(name).or_default();
-            continue;
-        }
-        match &current {
-            Some(name) => {
-                let buf = sections.get_mut(name).unwrap();
-                buf.push_str(line);
-                buf.push('\n');
-            }
-            None => {
-                header.push_str(line);
-                header.push('\n');
-            }
-        }
-    }
-    (parse_control(&header), sections)
-}
-
-fn write_script(dir: &str, name: &str, content: &str) -> String {
-    let path = format!("{dir}/{name}");
-    let _ = fs::write(&path, content);
-    let _ = Command::new("chmod").args(["+x", &path]).status();
-    path
-}
-
-fn cmd_compile_package(recipe_path: &str, out_override: Option<&str>) {
-    let text = match fs::read_to_string(recipe_path) {
-        Ok(t) => t,
-        Err(e) => {
-            println!("{RED}[spk] Failed to read recipe {recipe_path}: {e}{R}");
-            exit(1);
-        }
-    };
-    let (mut meta, sections) = parse_recipe(&text);
-    if meta.name.is_empty() || meta.version.is_empty() {
-        println!("{RED}[spk] Recipe is missing 'name' or 'version' in its header.{R}");
-        exit(1);
-    }
-    if meta.architecture.is_empty() {
-        meta.architecture = "x86_64".to_string();
-    }
-    let build_script = sections.get("build").map(|s| s.trim()).unwrap_or("");
-    let install_script = sections.get("install").map(|s| s.trim()).unwrap_or("");
-    if build_script.is_empty() || install_script.is_empty() {
-        println!(
-            "{RED}[spk] Recipe needs both a #--build-- and a #--install-- section.{R}"
-        );
-        exit(1);
-    }
-
-    static BUILD_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let build_id = BUILD_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let build_root = format!(
-        "/tmp/spk-compile-{}-{}-{}",
-        meta.name,
-        std::process::id(),
-        build_id
-    );
-    let control_dir = format!("{build_root}/control");
-    let stage_dir = format!("{build_root}/stage");
-    let _ = fs::remove_dir_all(&build_root);
-    if fs::create_dir_all(&control_dir).is_err() || fs::create_dir_all(&stage_dir).is_err() {
-        println!("{RED}[spk] Failed to create build dir {build_root}.{R}");
-        exit(1);
-    }
-
-    println!(
-        "{CYAN}[spk] Building {} {}...{R}",
-        meta.name, meta.version
-    );
-    let build_sh = write_script(&build_root, "build.sh", build_script);
-    let build_ok = Command::new("sh")
-        .arg(&build_sh)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !build_ok {
-        println!("{RED}[spk] Build step failed for {}.{R}", meta.name);
-        println!("  (left for inspection: {build_root})");
-        exit(1);
-    }
-
-    println!("{CYAN}[spk] Staging install into {stage_dir}...{R}");
-    let install_sh = write_script(&build_root, "install.sh", install_script);
-    let install_ok = Command::new("sh")
-        .arg(&install_sh)
-        .env("SPK_STAGE", &stage_dir)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !install_ok {
-        println!("{RED}[spk] Install step failed for {}.{R}", meta.name);
-        println!("  (left for inspection: {build_root})");
-        exit(1);
-    }
-    let staged_anything = fs::read_dir(&stage_dir)
-        .map(|mut d| d.next().is_some())
-        .unwrap_or(false);
-    if !staged_anything {
-        println!(
-            "{RED}[spk] Install step produced no files under $SPK_STAGE ({stage_dir}).{R}"
-        );
-        println!("  Nothing to package -- check the #--install-- section.");
-        exit(1);
-    }
-
-    let control_text = format!(
-        "name: {}\nversion: {}\narchitecture: {}\ndepends: {}\ndescription: {}\n",
-        meta.name, meta.version, meta.architecture, meta.depends, meta.description
-    );
-    let _ = fs::write(format!("{control_dir}/control"), control_text);
-    for hook in ["preinst", "postinst", "prerm", "postrm"] {
-        if let Some(script) = sections.get(hook) {
-            if !script.trim().is_empty() {
-                write_script(&control_dir, hook, script);
-            }
-        }
-    }
-
-    let control_tar = format!("{build_root}/control.tar.xz");
-    let data_tar = format!("{build_root}/data.tar.xz");
-    let control_tar_ok = Command::new("tar")
-        .args(["-cJf", &control_tar, "-C", &control_dir, "."])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let data_tar_ok = Command::new("tar")
-        .args(["-cJf", &data_tar, "-C", &stage_dir, "."])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !control_tar_ok || !data_tar_ok {
-        println!("{RED}[spk] Failed to build control.tar.xz/data.tar.xz for {}.{R}", meta.name);
-        exit(1);
-    }
-
-    let out_path = out_override
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("{}-{}.spkg", meta.name, meta.version));
-    let outer_ok = Command::new("tar")
-        .args([
-            "-cf",
-            &out_path,
-            "-C",
-            &build_root,
-            "control.tar.xz",
-            "data.tar.xz",
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let _ = fs::remove_dir_all(&build_root);
-    if !outer_ok {
-        println!("{RED}[spk] Failed to assemble {out_path}.{R}");
-        exit(1);
-    }
-    println!("{GREEN}[spk] Built {out_path}{R}");
-}
-
-// ── PackageKit backend (script protocol) ─────────────────────────────────────
-//
-// PackageKit spawns this as `spk packagekit-backend` and communicates via
-// stdin/stdout using a line-based protocol. Plasma Discover and any other
-// PackageKit frontend can then use SPK to install/list packages.
-//
-// Response format per line:
-//   package\t<status>\t<id>\t<summary>     (id = name;version;arch;repo)
-//   progress\t<percent>
-//   status\t<status_string>
-//   error\t<errorcode>\t<message>
-//   finished
-//
 fn cmd_packagekit_backend() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -4262,7 +3016,7 @@ fn cmd_packagekit_backend() {
                 pk_write!("status\tinstall");
                 pk_write!("package\tinstalling\t{pkg_id}\tInstalling {pkg_name}...");
                 pk_write!("progress\t10");
-                if fetch_and_install(pkg_name, target_root()) {
+                if transaction::execute_with_output(transaction::Options { yes: true, names: vec![pkg_name.into()], ..Default::default() }, transaction::Mode::Install, false).is_ok() {
                     pk_write!("progress\t100");
                     pk_write!("package\tinstalled\t{pkg_id}\t{pkg_name} installed");
                     pk_write!("finished");
@@ -4302,6 +3056,10 @@ fn cmd_packagekit_backend() {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+fn finish(result: Result<(),String>) {
+    if let Err(err) = result { eprintln!("[spk] {err}"); exit(1); }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -4313,57 +3071,9 @@ fn main() {
     match args[1].as_str() {
         "help" | "--help" | "-h" => print_help(),
 
-        "version" | "--version" | "-v" => println!("spk {VERSION}"),
+        "version" | "--version" | "-v" => print_version(),
 
-        "about" => print_about(),
-
-        "install" => {
-            let rest = &args[2..];
-            // --local-package <path>: the ONLY sanctioned way to install a
-            // local .spkg file. No warning here on success -- the flag
-            // itself already is the explicit "yes, I mean a local file"
-            // signal, so there's nothing left to confirm.
-            if let Some(pos) = rest.iter().position(|a| a == "--local-package") {
-                match rest.get(pos + 1) {
-                    Some(path) => cmd_install_local(path),
-                    None => {
-                        println!(
-                            "{RED}[spk] Error: --local-package requires a path.   \
-                             spk install --local-package /path/to/pkg.spkg{R}"
-                        );
-                        exit(1);
-                    }
-                }
-                return;
-            }
-
-            let names = names_in(rest);
-            if names.is_empty() {
-                println!("{RED}[spk] Error: specify a package.   spk install <pkg>...{R}");
-                exit(1);
-            }
-            // A bare argument that looks like a filesystem path is a
-            // mistake worth catching explicitly, not silently guessing at
-            // -- "spk install <name>" only ever means "fetch from a
-            // configured repo".
-            for pkg in &names {
-                if looks_like_local_path(pkg) {
-                    println!("{RED}[spk] '{pkg}' looks like a local file, not a repo package name.{R}");
-                    println!("  'spk install <name>' only fetches from configured repos.");
-                    println!("  To install a local .spkg file, use:");
-                    println!("    {BOLD}spk install --local-package {pkg}{R}");
-                    exit(1);
-                }
-            }
-            let dry = has_flag(rest, "--dry-run", "-n");
-            for pkg in &names {
-                if dry {
-                    cmd_solve(pkg, false);
-                } else {
-                    cmd_install(pkg);
-                }
-            }
-        }
+        "install" => finish(transaction::options(&args[2..],true,false).and_then(|o| transaction::execute(o,transaction::Mode::Install))),
 
         "local-package-repo" => {
             if args.len() < 3 {
@@ -4375,18 +3085,7 @@ fn main() {
             cmd_local_package_repo(&args[2]);
         }
 
-        "remove" | "uninstall" | "purge" => {
-            let rest = &args[2..];
-            let force = rest.iter().any(|a| a == "--force");
-            let yes = rest.iter().any(|a| a == "-y" || a == "--yes");
-            match rest.iter().find(|a| !a.starts_with('-')) {
-                Some(name) => cmd_remove(name, force, yes),
-                None => {
-                    println!("{RED}[spk] Error: specify a package.   spk remove <pkg>{R}");
-                    exit(1);
-                }
-            }
-        }
+        "remove" | "uninstall" | "purge" => finish(transaction::options(&args[2..],false,true).and_then(transaction::remove)),
 
         "list" => cmd_list(&args[2..]),
 
@@ -4420,8 +3119,8 @@ fn main() {
                 exit(1);
             }
         },
-        "upgrade" | "full-upgrade" | "dist-upgrade" => cmd_upgrade(&args[2..]),
-        "reinstall" => cmd_reinstall(&names_in(&args[2..])),
+        "system-upgrade" | "upgrade" | "full-upgrade" | "dist-upgrade" | "entire-system-upgrade" => finish(transaction::options(&args[2..],false,false).and_then(|o| transaction::execute(o,transaction::Mode::Upgrade))),
+        "reinstall" => finish(transaction::options(&args[2..],false,false).and_then(|o| transaction::execute(o,transaction::Mode::Reinstall))),
         "autoremove" => cmd_autoremove(&args[2..]),
         "mark-manual" | "mark-auto" | "hold" | "unhold" => cmd_mark(args[1].as_str(), &names_in(&args[2..])),
         "verify" => cmd_verify(&args[2..]),
@@ -4451,67 +3150,10 @@ fn main() {
             cmd_solve(reqs[0], porcelain);
         }
 
-        "create-live-image" => {
-            if args.len() < 3 {
-                println!(
-                    "{RED}[spk] Error: specify an output path.   \
-                     spk create-live-image <output.iso> [extra-package-name...]{R}"
-                );
-                exit(1);
-            }
-            cmd_create_live_image(&args[2], &args[3..]);
-        }
-
-        "system-upgrade" => cmd_system_upgrade(),
-
-        "compile" => {
-            let rest = &args[2..];
-            if rest.is_empty() {
-                println!(
-                    "{RED}[spk] Error: specify a recipe.   spk compile <recipe> [-o out.spkg]{R}"
-                );
-                exit(1);
-            }
-            let out = rest
-                .iter()
-                .position(|a| a == "-o" || a == "--output")
-                .and_then(|i| rest.get(i + 1))
-                .map(|s| s.as_str());
-            let recipe = match rest.iter().find(|a| !a.starts_with('-')) {
-                Some(r) => r,
-                None => {
-                    println!(
-                        "{RED}[spk] Error: specify a recipe.   spk compile <recipe> [-o out.spkg]{R}"
-                    );
-                    exit(1);
-                }
-            };
-            cmd_compile_package(recipe, out);
-        }
-
-        "build-image" => {
-            // Forward everything after "build-image" to spk-compile.py --
-            // this is the whole-image, from-source build orchestrator, not
-            // a single package. See `compile` above for that.
-            cmd_build_image(&args[2..].to_vec());
-        }
-
         "packagekit-backend" => cmd_packagekit_backend(),
 
         // ── Legacy aliases (v1.x compat) ─────────────────────────────────────
-        "system-install" | "userland-install" => {
-            println!("{YELLOW}[spk] '{} <pkg>' is now 'spk install <pkg>'{R}", args[1]);
-            if args.len() < 3 {
-                println!("{RED}[spk] Error: specify a package.{R}");
-                exit(1);
-            }
-            cmd_install(&args[2]);
-        }
-
-        "entire-system-upgrade" => {
-            println!("{YELLOW}[spk] 'entire-system-upgrade' is now 'spk system-upgrade'{R}");
-            cmd_system_upgrade();
-        }
+        "system-install" | "userland-install" => finish(transaction::options(&args[2..],true,false).and_then(|o| transaction::execute(o,transaction::Mode::Install))),
 
         unknown => {
             println!("{RED}[spk] Unknown command: '{unknown}'{R}");

@@ -5,16 +5,18 @@ from one or more configured repos and extracts them into the target root
 -- no Gentoo/Portage, no Flatpak, nothing borrowed from another distro's
 package format.
 
+Current development version: 2.6.0. See [CHANGELOG.md](CHANGELOG.md).
+
 ## Commands
 
 ```
-spk install <pkg>... [--dry-run]     Fetch and install packages from a configured repo
-spk install --local-package <path>   Install a local .spkg file (the ONLY way to install
+spk install <pkg>... [-y] [-n]       Plan, download, verify and install repository packages
+spk install --local-package <path> [-y]   Install a local .spkg file (the ONLY way to install
                                       from disk -- a bare path passed to 'install' is
                                       rejected on purpose, see ".spkg format" below)
 spk local-package-repo <folder>      Point 'install <name>' at a local folder of .spkg
                                       files too, at priority 1 (highest)
-spk remove <pkg> [-y] [--force]      Uninstall a package. Refuses if another installed
+spk remove <pkg>... [-y] [--force]      Uninstall a package. Refuses if another installed
                                       package still depends on it (--force overrides).
                                       Never deletes a file another installed package
                                       also owns.
@@ -25,7 +27,7 @@ spk upgrade [pkg...] [-y] [-n]       Upgrade packages with a newer version. -n/-
                                       only lists them. Held packages are skipped, and
                                       files the old version had but the new one dropped
                                       are deleted (unless another package owns them).
-spk reinstall <pkg>...               Fetch and install the same package again
+spk reinstall <pkg>... [-y]               Fetch and install the same package again
 spk autoremove [-y] [-n]             Remove packages that were installed only as
                                       dependencies and that nothing needs any more
 spk search <term>...                 Search installed and published packages (all terms)
@@ -40,33 +42,33 @@ spk verify [pkg...] [-v]             Check that every file in the records is on 
 spk check                            Report unmet dependencies and conflicts
 spk history                          The install/remove/upgrade log
 spk download <pkg>...                Save .spkg files without installing
-spk clean                            Delete leftover partial downloads from /tmp
+spk clean                            Delete leftover partial downloads
 spk repo list|add|remove             Show or change the configured repos (add takes
                                       --priority N and --key /path/key.pub)
 spk depends <pkg>                    Show a package's dependency tree
-spk create-live-image <out.iso>      Build a bootable image straight from a repo's
-                                      published packages, not from source (needs a
-                                      repo with index.txt)
-spk system-upgrade                   Re-fetch and reinstall every known SmechOS package
-spk compile <recipe> [-o out.spkg]   Build ONE package's source into a .spkg (pure Rust,
-                                      no spk-compile.py involved -- see "spk compile" below)
-spk build-image ...                  Forward to spk-compile.py (whole-image build
-                                      orchestration -- an entire SmechOS ISO from
-                                      source, not a single package)
-spk about                            Show version/credits
+spk system-upgrade [-y] [-n]         Upgrade all installed packages in one transaction
+spk version                          Show version, license and project information
+spk packagekit-backend               Run the PackageKit script backend
 spk help                             Show usage
 ```
 
-`compile` used to mean "forward to spk-compile.py" (v2.4.0 and earlier). That
-was a naming collision: in a package manager, "compile" should mean
-"turn one package's source into a package," not "build an entire OS
-image" -- an orchestration job that already has its own huge, separate
-tool (`spk-compile.py`). `build-image` is the new name for that old
-behavior; `compile` is now the real thing. If you're looking for the
-former `spk compile smechos` / `spk compile iso smechos` / etc., that's
-`spk build-image smechos` / `spk build-image iso smechos` now.
-
 ### Day-to-day package management
+
+`install`, `remove`, and `system-upgrade` show one combined plan and then ask
+`Continue? [y/N]`. Enter declines without modifying the installed system or
+creating a download cache. Use `-y`/`--yes` to authorize unattended changes,
+or `-n`/`--dry-run` to show the plan without acting. `install` ignores duplicate
+names, lists already-installed requested packages, and reports all unknown
+names before any package download.
+
+For installs and upgrades, libsolv first resolves the full transaction. spk
+then downloads packages in parallel to `/var/cache/spk/archives/` under the
+target root (override with `SPK_CACHE_DIR`), resumes incomplete downloads when
+possible, and checks every archive before unpacking anything into the target.
+No package state changes if a download fails; cached data may remain for retry.
+The install stage is not an atomic filesystem transaction: disk errors, failing
+hooks, or an interrupted apply can still leave partial changes. TTY output
+updates one progress line per stage; redirected output uses plain log lines.
 
 `install` marks the packages you name as explicitly installed and everything
 it pulls in as a dependency (`[auto]` in `spk list`). `autoremove` only ever
@@ -111,59 +113,25 @@ depends: qt6-base
 description: KDE Frameworks - KCoreAddons module
 ```
 
-`spk install <name>` requests `<name>.spkg` from each configured repo in
-priority order, falling back to the legacy bare `<name>.tar.xz` only if
-no repo has a `.spkg` for it -- existing repos don't break outright
-during the migration off the old bundle format.
-
-## `spk compile`: building a `.spkg` from source
-
-```
-spk compile <recipe> [-o out.spkg]
-```
-
-Run from inside an already-extracted (or already-cloned) source tree.
-A recipe is the same `control` header as above, followed by one or more
-`#--<section>--`-marked shell script blocks -- `build` and `install` are
-required, `preinst`/`postinst`/`prerm`/`postrm` are optional and become
-the package's hook scripts:
+For repository installs, `index.meta` must contain a SHA-256 pin for each
+selected package. Use `size` for archive bytes and `installed-size` for
+installed KiB. When size fields are absent, the plan reports the unknown
+portion rather than treating it as zero. Repository installs don't fall back
+to unindexed packages or legacy `.tar.xz` bundles. For example:
 
 ```
-name: hello-spk
-version: 1.0.0
-architecture: x86_64
-depends:
-description: Example package
-
-#--build--
-cc -O2 -o hello main.c
-
-#--install--
-mkdir -p "$SPK_STAGE/usr/bin"
-cp hello "$SPK_STAGE/usr/bin/hello"
-
-#--postinst--
-echo "hello-spk installed"
+name: foo
+version: 1.2.3
+depends: libfoo (>= 1.2)
+size: 10240
+installed-size: 8
+sha256: <64 hexadecimal characters>
 ```
 
-Header lines are parsed the same way the `.spkg` `control` file is
--- but only the header, up to the first `#--section--` marker. Script
-content is never scanned for `key:` pairs, so a build command with a
-literal colon in it (`echo "note: ..."`) can't be misread as metadata.
-
-`build` runs in the current directory with no special environment.
-`install` runs with `$SPK_STAGE` set to a fresh staging directory --
-stage files there exactly as they should land relative to the install
-root (`$SPK_STAGE/usr/bin/hello`, not `$SPK_STAGE/hello`). Whatever ends
-up under `$SPK_STAGE` becomes `data.tar.xz`; the header plus any hook
-scripts become `control.tar.xz`. Output defaults to
-`<name>-<version>.spkg` in the current directory, or wherever `-o`
-points.
-
-This is pure Rust -- no Python, no `spk-compile.py` involved. It's a
-different job by an order of magnitude: `spk compile` builds one
-package; `spk build-image` (below) builds an entire SmechOS image,
-hundreds of phases, hours long. Don't confuse the two.
+The SHA-256 value protects the transaction against corruption; use signed
+indexes to authenticate the checksums themselves. A path passed explicitly
+with `--local-package` is trusted as operator input and verified against its
+own staged copy; any repository dependencies still require index checksums.
 
 ### Why `--local-package` is required, not auto-detected
 
@@ -186,10 +154,9 @@ as any `https://` repo.
 
 ## Installed-package database
 
-Every `install` (whether `.spkg` or legacy `.tar.xz`) writes a record to
+Every `.spkg` installation writes a record to
 `/var/lib/spk/installed/<name>` (or `<root>/var/lib/spk/installed/<name>`
-when installing under an alternate root, e.g. `create-live-image`'s
-scratch chroot):
+when installing under an alternate root, for example an image staging root):
 
 ```
 name: kcoreaddons
@@ -214,39 +181,13 @@ re-reading any archive:
   prompt.
 - **`spk list`** — just lists everything under `installed/`.
 
-## `spk create-live-image`
-
-```
-spk create-live-image <out.iso> [extra-package-name...]
-```
-
-Builds a bootable image straight from a repo's already-published
-`.spkg` packages -- no compiler, no `spk-compile.py`, no source tree.
-It fetches `index.txt` (a sorted `name version` per line, written by
-`spk-compile`'s `phase_bundle_spkg_packages`) from the first configured
-repo that has one, installs every package it lists (plus any extra
-names given on the command line) into a scratch root, `mksquashfs`'s
-the result, and -- if the scratch root itself contains `/boot/vmlinuz`
-and `/boot/live-initrd.img` -- assembles a real bootable ISO via
-`grub-mkrescue` (preferring the scratch root's own from-source
-`usr/bin/grub-mkrescue` over the host's, same reasoning as
-`spk-compile.py`'s `_grub_mkrescue`). If those boot assets aren't part
-of the package set, it still emits the squashfs and says so plainly
-rather than producing a silently-broken ISO.
-
-This is the first real package-discovery mechanism in the system:
-earlier versions of `spk` had the SmechOS package list (`SMECHOS_PACKAGES`)
-hardcoded into the binary itself. `index.txt` replaces that with
-something a repo actually publishes.
-
 ## Build requirements
 
-- Rust + Cargo (any recent stable toolchain)
-- **Minimal crate dependencies** -- `Cargo.toml` pulls in `yaml-rust2` for
+- Rust + Cargo 1.89 or newer (dependency crates may require a newer toolchain)
+- **Minimal Rust crate dependencies** -- `Cargo.toml` pulls in `yaml-rust2` for
   real YAML parsing (`/etc/spk-repo-conf.yaml`) and nothing else. `spk` is
   still a small, mostly static-logic binary; it shells out to system tools
-  for everything external (HTTP, TLS, archives) rather than linking against
-  crates for those.
+  for HTTP, TLS, and archives. The native dependency solver is libsolv.
 
 ```sh
 cargo build --release
@@ -260,9 +201,11 @@ present in `$PATH` on whatever machine runs it:
 
 | Tool | Used for |
 |---|---|
-| `curl` | Fetching `.spkg`/`.tar.xz` packages from any configured repo (`https://` or `file://`) |
-| `tar` | Extracting `.spkg`'s outer container + its `control.tar.xz`/`data.tar.xz` members, and legacy `.tar.xz` packages |
-| `sudo` | Privilege escalation when not already running as root (for writing into the target root, or `/etc/spk-repo-conf.yaml`) |
+| `curl` | Fetching `.spkg` packages from any configured repo (`https://` or `file://`) |
+| `tar` | Extracting `.spkg`'s outer container + its `control.tar.xz`/`data.tar.xz` members |
+| `openssl` | SHA-256 verification and Ed25519 repository verification |
+| `mktemp` | Private transaction staging |
+| `sudo` | Launch spk as root for normal system transactions |
 
 No Gentoo Portage, no Flatpak, no GerritHub REST API calls -- those were
 all removed. See "Architecture history" below for why.
@@ -292,8 +235,7 @@ the solver behind DNF. libsolv is a required dependency: `libsolv.so` at run
 time and its development files (`libsolv-dev` / `libsolv-devel`, which include
 `libsolvext`) to build. Version comparison follows dpkg rules.
 
-`SPK_SOLVER=builtin` switches to the older in-tree solver, and
-`SPK_SOLVER=compare` runs both and prints any difference on stderr.
+libsolv is the only dependency solver. There is no unchecked resolver fallback.
 
 ### Signed repositories
 
@@ -326,7 +268,7 @@ With a `key`, `spk` verifies the repo and **fails closed**:
   another repo or to the legacy `.tar.xz` format, because a lower-priority
   unsigned repo could otherwise serve a same-named package.
 
-A repo with no `key` is *unsigned*: it keeps working (with a warning for
+A repo with no `key` is *unsigned*: indexed archives with checksums still work (with a warning for
 non-`file://` repos) unless `require_signed: true` or `SPK_REQUIRE_SIGNED=1`
 is set. `file://` repos are exempt, since a directory on your own machine is
 yours. A configured key that cannot be read is an error, never "unsigned".
@@ -335,14 +277,10 @@ Legacy `.tar.xz` bundles carry no hash pin and are not accepted from signed repo
 `spk repo-status` shows each repo's policy and whether its index verifies right
 now (exit 1 if a keyed repo is rejected).
 
-Currently published (see `SMECHOS_PACKAGES` in `src/main.rs`, used by
-`system-upgrade` to know what to re-fetch -- `install` can fetch any name,
-unknown ones just 404): `base-system`, `kernel-modules`, `firmware`,
-`bootloader-grub`, `kde-frameworks`, `plasma`, `qt6`, `mesa-graphics`,
-`plasma-discover`, `packagekit-spk`. These are category-level bundles
-still being migrated to individual per-component `.spkg` packages --
-see `spk-compile`'s `phase_bundle_spkg_packages` for the KF6/Plasma/Qt6
-modules that already build as separate packages.
+`system-upgrade` considers the installed package database and available
+versions rather than a hardcoded category list. PackageKit still exposes its
+existing protocol. Repositories that don't publish per-package `sha256` fields
+need updated metadata before v2.6.0 can install from them.
 
 `base-system` was rebuilt from source against musl+Clang after the
 original copy turned out to be corrupted in the `spk-repo-gun` git history
@@ -378,6 +316,18 @@ via its REST file-content API. Both of these were removed:
   correct size (just separately corrupted at the source, an unrelated
   problem). The REST API is built for reviewing source diffs, not serving
   large binaries reliably. GitHub Releases has no such limit.
+
+## Testing
+
+Run `cargo test --locked`. Run the CLI transaction suite with Python 3 and
+bubblewrap on Linux (the test process sees itself as root inside the user
+namespace and uses temporary target roots, caches, and fixture repositories):
+
+```sh
+cargo build --locked
+bwrap --unshare-user --uid 0 --gid 0 --dev-bind / / --proc /proc -- \
+  python3 tests/transactions.py target/debug/spk
+```
 
 ## License
 
