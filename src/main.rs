@@ -754,9 +754,11 @@ fn commit_rollback_markers(repos: &[Repo]) {
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let output = Command::new("curl").args(["--disable","--globoff","-sfL","--max-time","120","--url",url])
-        .output().map_err(|err| format!("cannot fetch {url}: {err}"))?;
-    if output.status.success() { Ok(output.stdout) } else { Err(format!("cannot fetch {url}")) }
+    let output = Command::new("curl").args(["--disable","--globoff","-sSfL","--max-time","120","--url",url])
+        .output().map_err(|err| format!("cannot fetch {url}: cannot run curl: {err}"))?;
+    if output.status.success() { return Ok(output.stdout); }
+    let detail = String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("").trim().to_string();
+    Err(if detail.is_empty() { format!("cannot fetch {url}") } else { format!("cannot fetch {url}: {detail}") })
 }
 
 thread_local! {
@@ -1990,6 +1992,7 @@ fn solve_with_backend(uni: &resolver::Universe, req: &[Vec<resolver::Dep>]) -> R
 /// marked untrusted are not used by the transaction solver.
 fn fetch_index_meta() -> Result<Option<Vec<resolver::Pkg>>, String> {
     let mut all: Vec<resolver::Pkg> = Vec::new();
+    let mut unreachable: Vec<String> = Vec::new();
     for repo in load_repos().iter().filter(|r| r.priority < 100) {
         match trust_of(repo) {
             Ok(_) => {}
@@ -2001,7 +2004,10 @@ fn fetch_index_meta() -> Result<Option<Vec<resolver::Pkg>>, String> {
         }
         let vi = match verified_index(repo) {
             Ok(v) => v,
-            Err(IndexError::Unreachable(_)) => continue,
+            Err(IndexError::Unreachable(m)) => {
+                unreachable.push(format!("repo '{}': {m}", repo.name));
+                continue;
+            }
             Err(IndexError::Untrusted(m)) => {
                 return Err(format!("repo '{}' failed verification: {m}", repo.name));
             }
@@ -2012,6 +2018,16 @@ fn fetch_index_meta() -> Result<Option<Vec<resolver::Pkg>>, String> {
                 all.push(p);
             }
         }
+    }
+    finish_index(all, &unreachable)
+}
+
+/// No usable metadata because every repo was unreachable is an error, not an
+/// empty package list: callers would otherwise report "Unknown packages" for
+/// packages the repo does publish.
+fn finish_index(all: Vec<resolver::Pkg>, unreachable: &[String]) -> Result<Option<Vec<resolver::Pkg>>, String> {
+    if all.is_empty() && !unreachable.is_empty() {
+        return Err(format!("no repository could be reached: {}", unreachable.join("; ")));
     }
     Ok(if all.is_empty() { None } else { Some(all) })
 }
@@ -3160,6 +3176,32 @@ fn main() {
             println!("  Use '{BOLD}spk help{R}' to see valid commands.");
             exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod unreachable_tests {
+    use super::*;
+
+    #[test]
+    fn all_repos_unreachable_is_an_error_naming_the_cause() {
+        let err = finish_index(Vec::new(), &["repo 'smech-pkg': cannot fetch https://x/index.meta: curl: (77) error setting certificate file".to_string()])
+            .unwrap_err();
+        assert!(err.contains("no repository could be reached"));
+        assert!(err.contains("smech-pkg"));
+        assert!(err.contains("(77)"));
+    }
+
+    #[test]
+    fn no_repos_and_nothing_unreachable_stays_none() {
+        assert!(finish_index(Vec::new(), &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn reachable_repo_wins_over_unreachable_one() {
+        let pkg = resolver::Pkg::new("fastfetch", "2.66.0", "", "", "");
+        let got = finish_index(vec![pkg], &["repo 'other': down".to_string()]).unwrap().unwrap();
+        assert_eq!(got.len(), 1);
     }
 }
 

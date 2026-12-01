@@ -310,10 +310,50 @@ impl Cache {
     }
     fn archive(&self, hash:&str)->PathBuf { self.dir.join(format!("{hash}.spkg")) }
     fn stage(&self) -> Result<Stage,String> {
-        let output=Command::new("mktemp").arg("-d").arg(self.dir.join("transaction.XXXXXXXX"))
-            .output().map_err(|e|e.to_string())?;
-        if !output.status.success() { return Err("Cannot create private transaction staging directory".into()); }
-        Ok(Stage(PathBuf::from(String::from_utf8(output.stdout).map_err(|e|e.to_string())?.trim_end_matches('\n'))))
+        make_private_dir(&self.dir, "transaction")
+            .map(Stage)
+            .map_err(|e| format!("Cannot create private transaction staging directory in {}: {e}", self.dir.display()))
+    }
+}
+
+/// Create `<parent>/<prefix>.<random>` with mode 0700, retrying on collisions.
+/// Done in-process: the base image does not necessarily ship `mktemp`.
+fn make_private_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let mut last = None;
+    for _ in 0..64 {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{prefix}.{:08x}", (nanos as u64) ^ ((std::process::id() as u64) << 12) ^ ((n as u64) << 4)));
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free staging directory name")))
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    #[test]
+    fn private_dir_is_created_without_external_commands_and_is_owner_only() {
+        let base = std::env::temp_dir().join(format!("spk-stage-test-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let a = make_private_dir(&base, "transaction").unwrap();
+        let b = make_private_dir(&base, "transaction").unwrap();
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("transaction."));
+        assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_parent_is_reported_not_swallowed() {
+        let missing = std::env::temp_dir().join(format!("spk-no-such-{}/x", std::process::id()));
+        assert!(make_private_dir(&missing, "transaction").is_err());
     }
 }
 
