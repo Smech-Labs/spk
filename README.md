@@ -5,7 +5,7 @@ from one or more configured repos and extracts them into the target root
 -- no Gentoo/Portage, no Flatpak, nothing borrowed from another distro's
 package format.
 
-Current development version: 2.6.0. See [CHANGELOG.md](CHANGELOG.md).
+Current development version: 2.6.1. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Commands
 
