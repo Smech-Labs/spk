@@ -62,6 +62,27 @@ class Transactions(unittest.TestCase):
             os.close(master)
             if slave >= 0: os.close(slave)
 
+    def test_directory_keeps_index_and_downloads_in_channel(self):
+        channel = self.repo / 'spk' / 'rc4'
+        channel.mkdir(parents=True)
+        for path in self.repo.iterdir():
+            if path.is_file(): path.rename(channel / path.name)
+        (self.repo / 'index.meta').write_text('name: unrelated\nversion: 9\n')
+        (self.repo / 'a.spkg').write_bytes(b'wrong channel')
+        with pathlib.Path(self.env['SPK_REPO_CONF']).open('a') as f:
+            f.write('    directory: spk/rc4\n')
+        result = self.run_spk('install', 'a', '-y')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / 'usr/share/a').read_bytes(), b'1')
+        self.assertEqual((self.root / 'usr/share/common').read_bytes(), b'1')
+
+    def test_invalid_directory_does_not_fall_back_to_repo_root(self):
+        with pathlib.Path(self.env['SPK_REPO_CONF']).open('a') as f:
+            f.write('    directory: ../rc4\n')
+        result = self.run_spk('install', 'a', '-y')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.root / 'usr/share/a').exists())
+
     def test_default_no_preserves_target_and_cache(self):
         result=self.run_spk('install','a',reply=b'\n')
         self.assertEqual(result.returncode,0,result.stdout)

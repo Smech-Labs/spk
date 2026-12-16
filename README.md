@@ -5,7 +5,7 @@ from one or more configured repos and extracts them into the target root
 -- no Gentoo/Portage, no Flatpak, nothing borrowed from another distro's
 package format.
 
-Current development version: 2.6.1. See [CHANGELOG.md](CHANGELOG.md).
+Current development version: 2.6.2. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Commands
 
@@ -227,6 +227,23 @@ repos:
     url: https://github.com/Smech-Labs/SmechDeploy/releases/download/v1.0.0-packages
     priority: 10
 ```
+
+### Repository directories (2.6.2+)
+
+An optional `directory` selects a package and index directory under `url`:
+
+```yaml
+repos:
+  - name: smech-rc4
+    url: https://pkg.smech.xyz
+    directory: spk/rc4
+    priority: 1
+```
+
+SPK reads the indexes, signatures, and archives from `/spk/rc4/` for
+this entry, not from the repository root. Omit `directory` for the
+original flat layout. Use a distinct repo name for each enabled channel.
+Directory segments may contain ASCII letters, numbers, `-`, and `_`.
 
 ### Dependency solver
 

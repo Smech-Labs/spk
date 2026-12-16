@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.6.2
+
+- Add an optional `directory` to repository entries. Indexes, signatures,
+  and downloads use the selected subdirectory. Existing flat repos are unchanged.
+
 ## 2.6.1
 
 - Report an unreachable repository as an error that names the cause (for

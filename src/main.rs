@@ -434,6 +434,7 @@ const NIX2SPK_PUBKEY: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA/B2iaP
 struct Repo {
     name: String,
     url: String,
+    directory: Option<String>,
     priority: u8,
     /// Where the public key was read from (kept so the config can be rewritten).
     key_path: Option<String>,
@@ -445,10 +446,30 @@ struct Repo {
 }
 
 impl Repo {
+    fn endpoint(&self) -> String {
+        let base = self.url.trim_end_matches('/');
+        match &self.directory {
+            Some(path) => format!("{base}/{path}"),
+            None => base.to_string(),
+        }
+    }
+
+    fn rollback_name(&self) -> String {
+        let name: String = self.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        match &self.directory {
+            None => name,
+            Some(path) => {
+                let encoded: String = path.bytes().map(|b| format!("{b:02x}")).collect();
+                format!("{name}.{encoded}")
+            }
+        }
+    }
+
     fn unsigned(name: &str, url: &str, priority: u8) -> Repo {
         Repo {
             name: name.to_string(),
             url: url.to_string(),
+            directory: None,
             priority,
             key_path: None,
             key: Ok(None),
@@ -483,7 +504,11 @@ fn parse_repo_conf(text: &str) -> Vec<Repo> {
             .and_then(|p| u8::try_from(p).ok())
             .unwrap_or(50);
         let key_path = entry["key"].as_str().map(|s| s.to_string());
-        let key = match &key_path {
+        let directory_value = &entry["directory"];
+        let directory = if directory_value.is_badvalue() { None } else {
+            Some(directory_value.as_str().unwrap_or("").to_string())
+        };
+        let mut key = match &key_path {
             None => Ok(None),
             Some(path) => match fs::read_to_string(path) {
                 Ok(pem) if pem.contains("BEGIN PUBLIC KEY") => Ok(Some(pem)),
@@ -491,9 +516,17 @@ fn parse_repo_conf(text: &str) -> Vec<Repo> {
                 Err(e) => Err(format!("cannot read key file {path}: {e}")),
             },
         };
+        if let Some(path) = &directory {
+            if path.len() > 96 || url.contains(['?', '#']) || !path.split('/').all(|segment| {
+                !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            }) {
+                key = Err("invalid repository directory: expected a relative slash-separated path of letters, digits, hyphens, and underscores (maximum 96 bytes), without a query or fragment in the base URL".into());
+            }
+        }
         repos.push(Repo {
             name: name.to_string(),
             url: url.to_string(),
+            directory,
             priority,
             key_path,
             key,
@@ -513,6 +546,10 @@ fn repos_to_yaml(repos: &[Repo]) -> String {
     let mut out = String::from("repos:\n");
     for r in repos {
         out.push_str(&format!("  - name: {}\n    url: {}\n    priority: {}\n", r.name, r.url, r.priority));
+        if let Some(directory) = &r.directory {
+            let canonical = if directory.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_/".contains(&b)) { directory.as_str() } else { "" };
+            out.push_str(&format!("    directory: '{canonical}'\n"));
+        }
         if let Some(k) = &r.key_path {
             out.push_str(&format!("    key: {k}\n"));
         }
@@ -715,8 +752,7 @@ fn check_signed_index(
         )));
     }
     let marker_dir = state_dir.join("index-generated");
-    let safe: String = repo.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let marker = marker_dir.join(safe);
+    let marker = marker_dir.join(repo.rollback_name());
     if let Some(seen) = fs::read_to_string(&marker).ok().and_then(|t| t.trim().parse::<u64>().ok()) {
         if generated < seen {
             return Err(untrusted(format!(
@@ -742,12 +778,11 @@ fn record_rollback_marker(marker: &Path, generated: u64) {
 
 fn commit_rollback_markers(repos: &[Repo]) {
     for repo in repos {
-        let key = format!("{}|{}", repo.name, repo.url);
+        let key = format!("{}|{}", repo.name, repo.endpoint());
         let result = INDEX_CACHE.with(|c|c.borrow().get(&key).cloned());
         if let Some(Ok(index)) = result {
             if let Some(generated) = index.generated.filter(|_|index.signed) {
-                let safe: String = repo.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' {c} else {'_'}).collect();
-                record_rollback_marker(&state_dir().join("index-generated").join(safe),generated);
+                record_rollback_marker(&state_dir().join("index-generated").join(repo.rollback_name()),generated);
             }
         }
     }
@@ -785,12 +820,12 @@ fn refuse_trust() -> bool {
 
 /// The (verified, if the repo has a key) index of `repo`, fetched at most once per run.
 fn verified_index(repo: &Repo) -> Result<std::rc::Rc<VerifiedIndex>, IndexError> {
-    let key = format!("{}|{}", repo.name, repo.url);
+    let key = format!("{}|{}", repo.name, repo.endpoint());
     if let Some(hit) = INDEX_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
     let result = (|| {
-        let base = repo.url.trim_end_matches('/');
+        let base = repo.endpoint();
         let trust = match trust_of(repo) {
             Ok(t) => t,
             Err(TrustError::Broken(m)) => return Err(IndexError::Untrusted(m)),
@@ -882,7 +917,7 @@ fn fetch_package_ext(pkg: &str, ext: &str, dest_tmp: &str) -> bool {
                 repo.name, repo.url
             );
         }
-        let base = repo.url.trim_end_matches('/');
+        let base = repo.endpoint();
         let trust = match trust_of(repo) {
             Ok(t) => t,
             Err(TrustError::Disallowed(m)) => {

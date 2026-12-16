@@ -108,7 +108,7 @@ fn repo_download(p: resolver::Pkg, repos: &[Repo]) -> Result<Download, String> {
         return Err(format!("{} {} is indexed but {} serves only its latest archive by name", p.name, p.version, repo.name));
     }
     let (size, installed_size) = sizes(&idx.meta, &p);
-    let source = Source::Repo(format!("{}/{}.spkg", repo.url.trim_end_matches('/'), p.name));
+    let source = Source::Repo(format!("{}/{}.spkg", repo.endpoint(), p.name));
     Ok(Download { package: p, source, checksum, size, installed_size })
 }
 
