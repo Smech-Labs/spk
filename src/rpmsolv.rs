@@ -66,6 +66,7 @@ const SOLVER_ERASE: Id = 0x0200;
 const SOLVER_UPDATE: Id = 0x0300;
 const SOLVER_FLAG_ALLOW_VENDORCHANGE: c_int = 3;
 const REPO_EXTEND_SOLVABLES: c_int = 1 << 4;
+const REPO_USE_ROOTDIR: c_int = 1 << 5;
 const TESTCASE_RESULT_PROBLEMS: c_int = 1 << 1;
 const SOLVER_TRANSACTION_SHOW_ACTIVE: c_int = 1 << 0;
 const SOLVER_TRANSACTION_SHOW_OBSOLETES: c_int = 1 << 2;
@@ -212,36 +213,110 @@ unsafe fn load_file(pool: *mut Pool, repo: *mut Repo, path: &str, language: *con
     Ok(())
 }
 
-/// Solve `request` against `repos` and the RPM database under `root` (when `read_installed`), for `arch`.
-pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], request: &Request) -> Result<Vec<Step>, String> {
-    unsafe {
-        let pool = pool_create();
-        pool_setdisttype(pool, DISTTYPE_RPM);
-        pool_setarch(pool, cstr(arch)?.as_ptr());
-        if read_installed {
-            pool_set_rootdir(pool, cstr(root)?.as_ptr());
-            let installed = repo_create(pool, c"@System".as_ptr());
-            // A root without an RPM database simply has nothing installed yet.
-            let _ = repo_add_rpmdb(installed, std::ptr::null_mut(), 0);
-            pool_set_installed(pool, installed);
+fn util_join(root: &str, path: &str) -> String {
+    format!("{}/{}", root.trim_end_matches('/'), path.trim_start_matches('/'))
+}
+
+type Loaded =(*mut Pool, Vec<(c_int, c_int, usize)>, Option<(c_int, c_int)>);
+
+/// Create a pool holding the installed database (when asked) and every repository. Returns the pool, the
+/// solvable-id range of each repository, and the range of the installed repository.
+unsafe fn load_pool(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource]) -> Result<Loaded, String> {
+    let pool = pool_create();
+    pool_setdisttype(pool, DISTTYPE_RPM);
+    pool_setarch(pool, cstr(arch)?.as_ptr());
+    let mut inst = None;
+    if read_installed {
+        let installed = repo_create(pool, c"@System".as_ptr());
+        // REPO_USE_ROOTDIR makes libsolv read the database of the pool's root instead of the running system's.
+        pool_set_rootdir(pool, cstr(root)?.as_ptr());
+        // A root without an RPM database simply has nothing installed yet.
+        let rc = repo_add_rpmdb(installed, std::ptr::null_mut(), REPO_USE_ROOTDIR);
+        if std::env::var("SPK_DEBUG").is_ok() {
+            eprintln!("spk: read RPM database under {root}: rc={rc}, {} installed package(s)", (*installed).nsolvables);
         }
-        let mut ranges: Vec<(c_int, c_int, usize)> = Vec::new();
-        for (i, r) in repos.iter().enumerate() {
-            let repo = repo_create(pool, cstr(&r.name)?.as_ptr());
-            (*repo).priority = r.priority;
-            if let Err(e) = load_file(pool, repo, &r.primary, std::ptr::null(), 0) {
+        pool_set_installed(pool, installed);
+        inst = Some(((*installed).start, (*installed).end));
+    }
+    let mut ranges: Vec<(c_int, c_int, usize)> = Vec::new();
+    for (i, r) in repos.iter().enumerate() {
+        let repo = repo_create(pool, cstr(&r.name)?.as_ptr());
+        (*repo).priority = r.priority;
+        if let Err(e) = load_file(pool, repo, &r.primary, std::ptr::null(), 0) {
+            pool_free(pool);
+            return Err(e);
+        }
+        if let Some(fl) = &r.filelists {
+            if let Err(e) = load_file(pool, repo, fl, c"FL".as_ptr(), REPO_EXTEND_SOLVABLES) {
                 pool_free(pool);
                 return Err(e);
             }
-            if let Some(fl) = &r.filelists {
-                if let Err(e) = load_file(pool, repo, fl, c"FL".as_ptr(), REPO_EXTEND_SOLVABLES) {
-                    pool_free(pool);
-                    return Err(e);
-                }
-            }
-            ranges.push(((*repo).start, (*repo).end, i));
         }
-        pool_createwhatprovides(pool);
+        ranges.push(((*repo).start, (*repo).end, i));
+    }
+    pool_createwhatprovides(pool);
+    Ok((pool, ranges, inst))
+}
+
+/// A package as the query commands show it.
+#[derive(Clone, Debug)]
+pub struct Pkg {
+    pub name: String,
+    pub evr: String,
+    pub arch: String,
+    pub repo: String,
+    pub installed: bool,
+    pub summary: String,
+    pub description: String,
+    pub url: String,
+    pub license: String,
+    pub download_size: u64,
+    pub install_size: u64,
+}
+
+/// Every package of the installed database (when asked) and the repositories.
+pub fn query(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource]) -> Result<Vec<Pkg>, String> {
+    unsafe {
+        let (pool, ranges, inst) = load_pool(root, read_installed, arch, repos)?;
+        let key = |k: &str| pool_str2id(pool, cstr(k).unwrap().as_ptr(), 0);
+        let mut out = Vec::new();
+        let mut spans: Vec<(c_int, c_int, String, bool)> = ranges.iter().map(|(s, e, i)| (*s, *e, repos[*i].name.clone(), false)).collect();
+        if let Some((s, e)) = inst {
+            spans.push((s, e, "@System".to_string(), true));
+        }
+        for (s, e, repo, installed) in spans {
+            for id in s..e {
+                let name = match lookup(pool, id, "solvable:name") {
+                    Some(n) if !n.is_empty() => n,
+                    _ => continue,
+                };
+                if installed && name == "gpg-pubkey" {
+                    continue;
+                }
+                out.push(Pkg {
+                    name,
+                    evr: lookup(pool, id, "solvable:evr").unwrap_or_default(),
+                    arch: lookup(pool, id, "solvable:arch").unwrap_or_default(),
+                    repo: repo.clone(),
+                    installed,
+                    summary: lookup(pool, id, "solvable:summary").unwrap_or_default(),
+                    description: lookup(pool, id, "solvable:description").unwrap_or_default(),
+                    url: lookup(pool, id, "solvable:url").unwrap_or_default(),
+                    license: lookup(pool, id, "solvable:license").unwrap_or_default(),
+                    download_size: pool_lookup_num(pool, id, key("solvable:downloadsize"), 0),
+                    install_size: pool_lookup_num(pool, id, key("solvable:installsize"), 0),
+                });
+            }
+        }
+        pool_free(pool);
+        Ok(out)
+    }
+}
+
+/// Solve `request` against `repos` and the RPM database under `root` (when `read_installed`), for `arch`.
+pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], request: &Request) -> Result<Vec<Step>, String> {
+    unsafe {
+        let (pool, ranges, _) = load_pool(root, read_installed, arch, repos)?;
 
         let mut job = Queue { elements: std::ptr::null_mut(), count: 0, alloc: std::ptr::null_mut(), left: 0 };
         queue_init(&mut job);

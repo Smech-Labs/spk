@@ -1,0 +1,242 @@
+//! Repository metadata: fetch `repomd.xml`, check its signature, download and verify the metadata it points
+//! to (`primary` and `filelists`), and hand the files to the solver.
+//!
+//! Layout of the cache, per repository: `<cache>/<repo>/meta/{repomd.xml, <checksum>-primary.xml.zst, ...}`.
+//! A new `repomd.xml` replaces the cached one only after everything it references has been verified.
+
+use crate::config::{Config, Repo};
+use crate::rpmsolv::RepoSource;
+use crate::util;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataEntry {
+    pub kind: String,
+    pub href: String,
+    pub checksum_type: String,
+    pub checksum: String,
+}
+
+/// Read the `<data>` entries of a repomd.xml. Only what spk needs: type, location and checksum.
+pub fn parse_repomd(text: &str) -> Vec<DataEntry> {
+    let mut out = Vec::new();
+    for chunk in text.split("<data type=\"").skip(1) {
+        let kind = match chunk.split('"').next() {
+            Some(k) => k.to_string(),
+            None => continue,
+        };
+        let block = chunk.split("</data>").next().unwrap_or(chunk);
+        let href = attr_after(block, "<location", "href=\"");
+        // "<checksum " (with the space) so that "<open-checksum" does not match.
+        let (checksum_type, checksum) = match block.find("<checksum ") {
+            Some(i) => {
+                let rest = &block[i..];
+                let ty = attr_after(rest, "<checksum", "type=\"").unwrap_or_default();
+                let sum = rest.split_once('>').and_then(|(_, r)| r.split('<').next()).unwrap_or("").trim().to_string();
+                (ty, sum)
+            }
+            None => (String::new(), String::new()),
+        };
+        if let Some(href) = href {
+            out.push(DataEntry { kind, href, checksum_type, checksum: checksum.to_ascii_lowercase() });
+        }
+    }
+    out
+}
+
+fn attr_after(text: &str, tag: &str, attr: &str) -> Option<String> {
+    let t = text.find(tag)?;
+    let rest = &text[t..];
+    let a = rest.find(attr)?;
+    let v = &rest[a + attr.len()..];
+    Some(v.split('"').next()?.to_string())
+}
+
+pub fn expand(url: &str) -> String {
+    url.replace("$basearch", &util::arch())
+}
+
+/// Download `url` to `dest` (through a `.part` file). `curl` handles https, http and file URLs.
+pub fn fetch(url: &str, dest: &Path) -> Result<(), String> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let _ = std::fs::remove_file(&part);
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "20", "-o"]).arg(&part).arg(url);
+    util::run(&mut cmd, &format!("downloading {url}")).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        e
+    })?;
+    std::fs::rename(&part, dest).map_err(|e| format!("cannot move {} into place: {e}", dest.display()))
+}
+
+/// Check `repomd.xml.asc` against `repomd.xml` with the repository key (gpgv).
+fn verify_signature(keyfile: &str, dir: &Path, repomd: &Path, asc: &Path) -> Result<(), String> {
+    let key = std::fs::read(keyfile).map_err(|e| format!("cannot read the repository key {keyfile}: {e}"))?;
+    let ring = dir.join("keyring.gpg");
+    if key.starts_with(b"-----BEGIN") {
+        let home = dir.join("gnupg");
+        std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        let _ = std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let _ = std::fs::remove_file(&ring);
+        let mut c = Command::new("gpg");
+        c.args(["--batch", "--yes", "--homedir"]).arg(&home).arg("--output").arg(&ring).arg("--dearmor").arg(keyfile);
+        util::run(&mut c, "gpg --dearmor")?;
+    } else {
+        std::fs::write(&ring, &key).map_err(|e| e.to_string())?;
+    }
+    let mut c = Command::new("gpgv");
+    c.arg("--keyring").arg(&ring).arg(asc).arg(repomd);
+    util::run(&mut c, "gpgv").map(|_| ()).map_err(|e| format!("the signature of the repository metadata is not valid: {e}"))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Make sure the cached metadata of `repo` is current and verified; return the files for the solver.
+fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
+    let base = expand(&repo.baseurl);
+    let base = base.trim_end_matches('/').to_string();
+    let dir = util::cache_dir(root).join(&repo.name).join("meta");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let new_md = dir.join("repomd.xml.new");
+    let new_asc = dir.join("repomd.xml.asc.new");
+    let unreachable = |e: String| format!("repository '{}' is unreachable: {e}", repo.name);
+    fetch(&format!("{base}/repodata/repomd.xml"), &new_md).map_err(unreachable)?;
+    if repo.repo_gpgcheck {
+        let key = repo.gpgkey.as_deref().ok_or(format!("repository '{}' asks for signed metadata but has no gpgkey", repo.name))?;
+        fetch(&format!("{base}/repodata/repomd.xml.asc"), &new_asc).map_err(|e| format!("repository '{}' has no metadata signature: {e}", repo.name))?;
+        verify_signature(key, &dir, &new_md, &new_asc).map_err(|e| format!("repository '{}': {e}", repo.name))?;
+    }
+    let text = std::fs::read_to_string(&new_md).map_err(|e| format!("cannot read the repository metadata: {e}"))?;
+    let entries = parse_repomd(&text);
+    let mut paths: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    for e in entries.iter().filter(|e| e.kind == "primary" || e.kind == "filelists") {
+        let dest = dir.join(util::file_name(&e.href));
+        let ok = dest.exists() && !e.checksum.is_empty() && util::hash_file(&e.checksum_type, &dest).map(|h| h == e.checksum).unwrap_or(false);
+        if !ok {
+            fetch(&format!("{base}/{}", e.href), &dest).map_err(unreachable)?;
+            if e.checksum.is_empty() {
+                return Err(format!("repository '{}': the metadata lists no checksum for {}", repo.name, e.href));
+            }
+            let got = util::hash_file(&e.checksum_type, &dest)?;
+            if got != e.checksum {
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!("repository '{}': checksum mismatch for {} (expected {}, got {got})", repo.name, e.href, e.checksum));
+            }
+        }
+        paths.insert(e.kind.clone(), dest);
+    }
+    let primary = paths.get("primary").ok_or(format!("repository '{}' has no primary metadata", repo.name))?.clone();
+    // Verified: switch the cached repomd over and drop metadata files nothing refers to any more.
+    let md = dir.join("repomd.xml");
+    if !same_file(&new_md, &md) {
+        std::fs::rename(&new_md, &md).map_err(|e| e.to_string())?;
+    } else {
+        let _ = std::fs::remove_file(&new_md);
+    }
+    if new_asc.exists() {
+        let _ = std::fs::rename(&new_asc, dir.join("repomd.xml.asc"));
+    }
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for f in rd.flatten() {
+            let p = f.path();
+            let name = f.file_name().to_string_lossy().into_owned();
+            if (name.contains("-primary.") || name.contains("-filelists.")) && !paths.values().any(|k| *k == p) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(RepoSource {
+        name: repo.name.clone(),
+        baseurl: base,
+        primary: primary.to_string_lossy().into_owned(),
+        filelists: paths.get("filelists").map(|p| p.to_string_lossy().into_owned()),
+        // The solver prefers the higher number; the configuration prefers the lower one.
+        priority: 100 - repo.priority,
+    })
+}
+
+/// The metadata already in the cache (verified when it was downloaded), without touching the network.
+pub fn cached(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
+    let mut out = Vec::new();
+    for repo in cfg.active() {
+        let dir = util::cache_dir(root).join(&repo.name).join("meta");
+        let text = std::fs::read_to_string(dir.join("repomd.xml")).map_err(|_| format!("no cached metadata for '{}'; run: spk update", repo.name))?;
+        let find = |kind: &str| parse_repomd(&text).into_iter().find(|e| e.kind == kind).map(|e| dir.join(util::file_name(&e.href))).filter(|p| p.exists());
+        let primary = find("primary").ok_or(format!("the cached metadata for '{}' is incomplete; run: spk update", repo.name))?;
+        out.push(RepoSource {
+            name: repo.name.clone(),
+            baseurl: expand(&repo.baseurl).trim_end_matches('/').to_string(),
+            primary: primary.to_string_lossy().into_owned(),
+            filelists: find("filelists").map(|p| p.to_string_lossy().into_owned()),
+            priority: 100 - repo.priority,
+        });
+    }
+    if out.is_empty() {
+        return Err(format!("no repository is enabled for the channel '{}'. See: spk repo list", cfg.channel));
+    }
+    Ok(out)
+}
+
+/// Refresh every active repository. Any unreachable or unverifiable repository is an error that names it.
+pub fn refresh(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
+    let active = cfg.active();
+    if active.is_empty() {
+        return Err(format!("no repository is enabled for the channel '{}'. See: spk repo list", cfg.channel));
+    }
+    active.into_iter().map(|r| refresh_one(r, root)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REPOMD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <revision>1</revision>
+  <data type="primary">
+    <checksum type="sha256">ABCDEF0123</checksum>
+    <open-checksum type="sha256">9999</open-checksum>
+    <location href="repodata/abcdef0123-primary.xml.zst"/>
+    <size>10</size>
+  </data>
+  <data type="filelists">
+    <checksum type="sha512">1111</checksum>
+    <open-checksum type="sha512">2222</open-checksum>
+    <location href="repodata/1111-filelists.xml.zst"/>
+  </data>
+  <data type="other">
+    <checksum type="sha256">3333</checksum>
+    <location href="repodata/3333-other.xml.zst"/>
+  </data>
+</repomd>"#;
+
+    #[test]
+    fn parses_the_data_entries() {
+        let e = parse_repomd(REPOMD);
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0], DataEntry { kind: "primary".into(), href: "repodata/abcdef0123-primary.xml.zst".into(), checksum_type: "sha256".into(), checksum: "abcdef0123".into() });
+        assert_eq!((e[1].kind.as_str(), e[1].checksum_type.as_str(), e[1].checksum.as_str()), ("filelists", "sha512", "1111"));
+    }
+
+    #[test]
+    fn open_checksum_is_not_mistaken_for_the_checksum() {
+        let e = parse_repomd(REPOMD);
+        assert_ne!(e[0].checksum, "9999");
+    }
+
+    #[test]
+    fn arch_is_substituted() {
+        assert_eq!(expand("https://x.invalid/r/$basearch"), format!("https://x.invalid/r/{}", util::arch()));
+    }
+
+    #[test]
+    fn garbage_gives_no_entries() {
+        assert!(parse_repomd("not xml at all").is_empty());
+    }
+}
