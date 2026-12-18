@@ -392,6 +392,7 @@ const MAGENTA: &str = "\x1b[35m";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod transaction;
+mod rpmsolv;
 // Fallback used only if /etc/spk-repo-conf.yaml is missing or fails to parse
 // (e.g. a system that predates this file, or one where it was deleted).
 const DEFAULT_RELEASE_URL: &str =
@@ -3200,6 +3201,8 @@ fn main() {
             }
             cmd_solve(reqs[0], porcelain);
         }
+
+        "rpm-plan" => finish(rpmsolv::cmd_plan(&args[2..])),
 
         "packagekit-backend" => cmd_packagekit_backend(),
 
