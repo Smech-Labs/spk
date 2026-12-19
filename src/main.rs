@@ -4,6 +4,7 @@
 mod config;
 mod exec;
 mod fetch;
+mod json;
 mod repo;
 mod rpmsolv;
 mod util;
@@ -25,6 +26,7 @@ struct Flags {
     yes: bool,
     dry_run: bool,
     cached: bool,
+    json: bool,
     enable: Vec<String>,
     disable: Vec<String>,
     rest: Vec<String>,
@@ -37,6 +39,7 @@ fn parse_flags(args: &[String]) -> Flags {
             "-y" | "--yes" | "--assumeyes" => f.yes = true,
             "-n" | "--dry-run" | "--assumeno" => f.dry_run = true,
             "-C" | "--cached" | "--cacheonly" => f.cached = true,
+            "--json" => f.json = true,
             _ if a.starts_with("--enablerepo=") => f.enable.push(a[13..].to_string()),
             _ if a.starts_with("--disablerepo=") => f.disable.push(a[14..].to_string()),
             _ => f.rest.push(a.clone()),
@@ -59,7 +62,7 @@ Packages
   downgrade <pkg>...   move packages to the next older version the repositories offer
   search <text>        search names and summaries
   info <pkg>           show details of a package
-  list [available|all] installed packages (default), or the ones the repositories offer
+  list [available|all|updates] installed packages (default), the ones the repositories offer, or the upgrades
   update               refresh repository metadata
   clean                delete downloaded packages
 
@@ -72,6 +75,7 @@ Options
   -y, --yes            do not ask for confirmation
   -n, --dry-run        show what would happen, change nothing
   -C, --cached         use the cached metadata without contacting the repositories
+  --json               machine-readable output (arrays for queries, JSON lines for transactions)
   --enablerepo=<id>    enable a repository for this run (comma-separated ids)
   --disablerepo=<id>   disable a repository for this run (* means all)
 
@@ -82,6 +86,9 @@ Environment: SPK_ROOT (target root, default /), SPK_REPO_DIR, SPK_CACHE_DIR.",
 }
 
 fn fail(msg: &str) -> ! {
+    if json::on() {
+        json::emit(&format!("{{\"event\":\"error\",\"message\":{}}}", json::s(msg)));
+    }
     eprintln!("spk: {msg}");
     std::process::exit(1);
 }
@@ -143,7 +150,12 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
     let repos = sources(cfg, root, flags.cached)?;
     let steps = rpmsolv::plan(root, true, &util::arch(), &repos, &request)?;
     if steps.is_empty() {
-        println!("Nothing to do.");
+        if json::on() {
+            json::emit("{\"event\":\"plan\",\"steps\":[],\"download_size\":0}");
+            json::emit("{\"event\":\"done\"}");
+        } else {
+            println!("Nothing to do.");
+        }
         return Ok(());
     }
     for s in steps.iter().filter(|s| s.action == Action::Erase) {
@@ -151,9 +163,17 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
             return Err(format!("this would remove '{}', which spk protects; refusing", s.name));
         }
     }
-    print_plan(&steps);
+    if json::on() {
+        let dl: u64 = steps.iter().filter(|s| s.action != Action::Erase).map(|s| s.download_size).sum();
+        json::emit(&format!("{{\"event\":\"plan\",\"steps\":{},\"download_size\":{dl}}}", json::array(&steps.iter().map(json::step).collect::<Vec<_>>())));
+    } else {
+        print_plan(&steps);
+    }
     if flags.dry_run {
         return Ok(());
+    }
+    if json::on() && !flags.yes {
+        return Err("--json needs -y (to run) or -n (to only show the plan)".to_string());
     }
     if root == "/" && !util::is_root() {
         return Err("changing the system needs root; run it with sudo".to_string());
@@ -162,15 +182,25 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
         return Err("cancelled".to_string());
     }
     let cache = util::cache_dir(root);
-    println!("\nDownloading:");
+    if !json::on() {
+        println!("\nDownloading:");
+    }
     let files = fetch::download(&steps, &cache, false)?;
     let gpgcheck = steps.iter().filter(|s| s.action != Action::Erase).all(|s| cfg.find(&s.repo).map_or(true, |r| r.gpgcheck));
     let mut keys: Vec<String> = cfg.active().iter().filter(|r| r.gpgcheck).filter_map(|r| r.gpgkey.clone()).filter(|k| std::path::Path::new(k).exists()).collect();
     keys.sort();
     keys.dedup();
-    println!("\nApplying:");
+    if json::on() {
+        json::emit("{\"event\":\"applying\"}");
+    } else {
+        println!("\nApplying:");
+    }
     exec::apply(root, &steps, &files, gpgcheck, &keys)?;
-    println!("\nDone.");
+    if json::on() {
+        json::emit("{\"event\":\"done\"}");
+    } else {
+        println!("\nDone.");
+    }
     Ok(())
 }
 
@@ -186,6 +216,11 @@ fn cmd_search(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Str
     let repos = sources(cfg, root, flags.cached)?;
     let mut all = rpmsolv::query(root, true, &util::arch(), &repos)?;
     all.sort_by(|a, b| a.name.cmp(&b.name).then(a.installed.cmp(&b.installed).reverse()));
+    if json::on() {
+        let hits: Vec<String> = all.iter().filter(|p| matches_ci(&p.name, &text) || matches_ci(&p.summary, &text)).map(json::pkg).collect();
+        println!("{}", json::array(&hits));
+        return Ok(());
+    }
     let mut shown = std::collections::HashSet::new();
     for p in all.iter().filter(|p| matches_ci(&p.name, &text) || matches_ci(&p.summary, &text)) {
         if shown.insert((p.name.clone(), p.arch.clone(), p.evr.clone())) {
@@ -207,6 +242,10 @@ fn cmd_info(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
     if hits.is_empty() {
         return Err(format!("no package named '{name}'"));
     }
+    if json::on() {
+        println!("{}", json::array(&hits.iter().map(|p| json::pkg(p)).collect::<Vec<_>>()));
+        return Ok(());
+    }
     for p in hits {
         println!("Name:        {}\nVersion:     {}\nArch:        {}\nFrom:        {}{}", p.name, p.evr, p.arch, p.repo, if p.installed { " (installed)" } else { "" });
         println!("Size:        {} installed, {} download\nLicense:     {}\nURL:         {}\nSummary:     {}\n\n{}\n", util::human(p.install_size), util::human(p.download_size), p.license, p.url, p.summary, p.description);
@@ -217,6 +256,24 @@ fn cmd_info(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
 fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), String> {
     let what = flags.rest.first().map(|s| s.as_str()).unwrap_or("installed");
     match what {
+        "updates" => {
+            let repos = sources(cfg, root, flags.cached)?;
+            let steps = rpmsolv::plan(root, true, &util::arch(), &repos, &Request::UpgradeAll)?;
+            let ups: Vec<&Step> = steps.iter().filter(|s| s.action == Action::Upgrade).collect();
+            if json::on() {
+                println!("{}", json::array(&ups.iter().map(|s| json::step(s)).collect::<Vec<_>>()));
+            } else {
+                for s in &ups {
+                    println!("{}-{}.{}  {}", s.name, s.evr, s.arch, s.repo);
+                }
+                println!("{} upgrade(s) available.", ups.len());
+            }
+        }
+        "installed" if json::on() => {
+            let repos = sources(cfg, root, true).unwrap_or_default();
+            let all = rpmsolv::query(root, true, &util::arch(), &repos)?;
+            println!("{}", json::array(&all.iter().filter(|p| p.installed).map(json::pkg).collect::<Vec<_>>()));
+        }
         "installed" => {
             let list = exec::installed(root)?;
             for p in &list {
@@ -227,6 +284,10 @@ fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
         "available" | "all" => {
             let repos = sources(cfg, root, flags.cached)?;
             let all = rpmsolv::query(root, what == "all", &util::arch(), &repos)?;
+            if json::on() {
+                println!("{}", json::array(&all.iter().map(json::pkg).collect::<Vec<_>>()));
+                return Ok(());
+            }
             let mut n = 0;
             for p in &all {
                 println!("{}-{}.{}  {}", p.name, p.evr, p.arch, p.repo);
@@ -234,13 +295,18 @@ fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
             }
             println!("{n} package(s).");
         }
-        other => return Err(format!("list what? 'installed', 'available' or 'all', not '{other}'")),
+        other => return Err(format!("list what? 'installed', 'available', 'all' or 'updates', not '{other}'")),
     }
     Ok(())
 }
 
 fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
+        Some("list") | None if json::on() => {
+            let items: Vec<String> = cfg.repos.iter().map(|r| format!("{{\"id\":{},\"enabled\":{},\"baseurl\":{},\"priority\":{},\"gpgcheck\":{},\"repo_gpgcheck\":{}}}", json::s(&r.name), r.enabled, json::s(&r.baseurl), r.priority, r.gpgcheck, r.repo_gpgcheck)).collect();
+            println!("{}", json::array(&items));
+            Ok(())
+        }
         Some("list") | None => {
             for r in &cfg.repos {
                 println!("{:<26} {:<10} {}", r.name, if r.enabled { "active" } else { "disabled" }, r.baseurl);
@@ -272,6 +338,7 @@ fn main() {
         usage();
         return;
     }
+    json::set(flags.json);
     let cmd = flags.rest.remove(0);
     let cmd = cmd.as_str();
     let root = util::root();

@@ -75,7 +75,11 @@ pub fn download(steps: &[Step], cache: &Path, quiet: bool) -> Result<Vec<Option<
                     None => break,
                 };
                 let r = download_one(&steps[i], cache);
-                if !quiet {
+                if crate::json::on() {
+                    let mut n = done.lock().unwrap();
+                    *n += 1;
+                    crate::json::emit(&format!("{{\"event\":\"downloaded\",\"done\":{},\"total\":{},\"name\":{},\"ok\":{}}}", *n, total, crate::json::s(&steps[i].nevra()), r.is_ok()));
+                } else if !quiet {
                     let mut n = done.lock().unwrap();
                     *n += 1;
                     match &r {

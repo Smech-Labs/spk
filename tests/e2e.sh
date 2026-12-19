@@ -164,6 +164,23 @@ check "install an older version explicitly" S -y install libfoo-1.0
 refuse "downgrade with nothing older is refused" S -y downgrade tool-a
 check "disable rolling-testing" S repo disable rolling-testing
 
+echo "== json interface (for Discover and other front ends)"
+J() { python3 -c "$1"; }
+check "search --json is a JSON array with the package" bash -c "$SPK --json search library | python3 -c \"import json,sys; d=json.load(sys.stdin); assert any(p['name']=='libfoo' for p in d)\""
+check "info --json describes a package" bash -c "$SPK --json info libfoo | python3 -c \"import json,sys; d=json.load(sys.stdin); assert d[0]['name']=='libfoo' and 'summary' in d[0]\""
+check "list installed --json shows installed packages" bash -c "$SPK --json list installed | python3 -c \"import json,sys; d=json.load(sys.stdin); assert any(p['name']=='tool-a' and p['installed'] for p in d)\""
+check "list available --json is an array" bash -c "$SPK --json list available | python3 -c \"import json,sys; assert isinstance(json.load(sys.stdin), list)\""
+check "list updates --json is an array" bash -c "$SPK --json list updates | python3 -c \"import json,sys; assert isinstance(json.load(sys.stdin), list)\""
+check "repo list --json has the ids" bash -c "$SPK --json repo list | python3 -c \"import json,sys; d=json.load(sys.stdin); assert {'rolling','rolling-testing','vendor'} <= {r['id'] for r in d}\""
+check "remove --json streams events and ends with done" bash -c "$SPK --json -y remove tool-a > $W/ev-remove.txt && python3 -c \"import json; e=[json.loads(l) for l in open('$W/ev-remove.txt')]; assert e[0]['event']=='plan' and e[-1]['event']=='done'\""
+check "install --json streams plan, downloads, applying, done" bash -c "$SPK --json -y install tool-a > $W/ev-install.txt && python3 -c \"import json; e=[json.loads(l) for l in open('$W/ev-install.txt')]; k=[x['event'] for x in e]; assert k[0]=='plan' and 'downloaded' in k and 'applying' in k and k[-1]=='done', k\""
+check "rpm's own output stays out of the JSON lines" bash -c "[ \$(grep -vc '^{' $W/ev-install.txt) -eq 0 ]"
+refuse "an unknown package gives an error event and a failing exit code" bash -c "$SPK --json -y install nope > $W/ev-err.txt"
+check "the error event is JSON" bash -c "python3 -c \"import json; e=[json.loads(l) for l in open('$W/ev-err.txt')]; assert e[-1]['event']=='error' and e[-1]['message']\""
+check "remove tool-b to test the --json guard" S -y remove tool-b
+refuse "--json without -y or -n refuses to change anything" bash -c "$SPK --json install tool-b >/dev/null 2>&1 </dev/null"
+refuse "and tool-b was not installed" rpm --root $SPK_ROOT -q tool-b
+
 echo "== remove"
 check "remove app" S -y remove app
 refuse "app is gone" rpm --root $SPK_ROOT -q app

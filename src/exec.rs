@@ -3,6 +3,7 @@
 //! file handling, and enforces the signature policy. `--root` is passed whenever `SPK_ROOT` is not `/`.
 
 use crate::rpmsolv::{Action, Step};
+use std::os::fd::AsFd;
 use crate::util;
 use std::path::PathBuf;
 use std::process::Command;
@@ -87,6 +88,12 @@ pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bo
         for (_, f) in &installs {
             c.arg(f);
         }
+        if crate::json::on() {
+            // rpm's own output must not mix with the JSON events on stdout
+            if let Ok(fd) = std::io::stderr().as_fd().try_clone_to_owned() {
+                c.stdout(std::process::Stdio::from(fd));
+            }
+        }
         let st = c.status().map_err(|e| format!("cannot run rpm: {e}"))?;
         if !st.success() {
             return Err(format!("rpm could not complete the installation ({st}); nothing after this point was done"));
@@ -98,6 +105,12 @@ pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bo
         c.arg("-e").arg("-v");
         for e in &erases {
             c.arg(e);
+        }
+        if crate::json::on() {
+            // rpm's own output must not mix with the JSON events on stdout
+            if let Ok(fd) = std::io::stderr().as_fd().try_clone_to_owned() {
+                c.stdout(std::process::Stdio::from(fd));
+            }
         }
         let st = c.status().map_err(|e| format!("cannot run rpm: {e}"))?;
         if !st.success() {
