@@ -204,6 +204,24 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
     Ok(())
 }
 
+/// Keep the newest version of each package (per name, architecture and installed state): the repositories keep
+/// several versions, and a front end wants one entry per package.
+fn newest_only(all: Vec<rpmsolv::Pkg>) -> Vec<rpmsolv::Pkg> {
+    let mut best: std::collections::HashMap<(String, String, bool), rpmsolv::Pkg> = std::collections::HashMap::new();
+    for p in all {
+        let key = (p.name.clone(), p.arch.clone(), p.installed);
+        match best.get(&key) {
+            Some(cur) if util::evr_cmp(&cur.evr, &p.evr) != std::cmp::Ordering::Less => {}
+            _ => {
+                best.insert(key, p);
+            }
+        }
+    }
+    let mut out: Vec<rpmsolv::Pkg> = best.into_values().collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.installed.cmp(&b.installed).reverse()));
+    out
+}
+
 fn matches_ci(hay: &str, needle: &str) -> bool {
     hay.to_lowercase().contains(&needle.to_lowercase())
 }
@@ -217,7 +235,7 @@ fn cmd_search(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Str
     let mut all = rpmsolv::query(root, true, &util::arch(), &repos)?;
     all.sort_by(|a, b| a.name.cmp(&b.name).then(a.installed.cmp(&b.installed).reverse()));
     if json::on() {
-        let hits: Vec<String> = all.iter().filter(|p| matches_ci(&p.name, &text) || matches_ci(&p.summary, &text)).map(json::pkg).collect();
+        let hits: Vec<String> = newest_only(all.clone()).iter().filter(|p| matches_ci(&p.name, &text) || matches_ci(&p.summary, &text)).map(json::pkg).collect();
         println!("{}", json::array(&hits));
         return Ok(());
     }
@@ -285,7 +303,7 @@ fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
             let repos = sources(cfg, root, flags.cached)?;
             let all = rpmsolv::query(root, what == "all", &util::arch(), &repos)?;
             if json::on() {
-                println!("{}", json::array(&all.iter().map(json::pkg).collect::<Vec<_>>()));
+                println!("{}", json::array(&newest_only(all).iter().map(json::pkg).collect::<Vec<_>>()));
                 return Ok(());
             }
             let mut n = 0;

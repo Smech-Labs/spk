@@ -119,3 +119,124 @@ mod tests {
         assert_eq!(file_name("Packages/c.rpm"), "c.rpm");
     }
 }
+
+/// RPM's version comparison (`rpmvercmp`) for one version or release string.
+pub fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    if a == b {
+        return Equal;
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    let alnum = |c: u8| c.is_ascii_alphanumeric();
+    loop {
+        while i < a.len() && !alnum(a[i]) && a[i] != b'~' && a[i] != b'^' {
+            i += 1;
+        }
+        while j < b.len() && !alnum(b[j]) && b[j] != b'~' && b[j] != b'^' {
+            j += 1;
+        }
+        // tilde sorts before everything, even the end of the string
+        match (a.get(i) == Some(&b'~'), b.get(j) == Some(&b'~')) {
+            (true, true) => {
+                i += 1;
+                j += 1;
+                continue;
+            }
+            (true, false) => return Less,
+            (false, true) => return Greater,
+            _ => {}
+        }
+        // caret sorts after the end of the string but before anything else
+        match (a.get(i) == Some(&b'^'), b.get(j) == Some(&b'^')) {
+            (true, true) => {
+                i += 1;
+                j += 1;
+                continue;
+            }
+            (true, false) => return if j >= b.len() { Greater } else { Less },
+            (false, true) => return if i >= a.len() { Less } else { Greater },
+            _ => {}
+        }
+        if i >= a.len() || j >= b.len() {
+            break;
+        }
+        let digits = a[i].is_ascii_digit();
+        let (si, sj) = (i, j);
+        if digits {
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+        } else {
+            while i < a.len() && a[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            while j < b.len() && b[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+        }
+        let (x, y) = (&a[si..i], &b[sj..j]);
+        if y.is_empty() {
+            return if digits { Greater } else { Less };
+        }
+        if digits {
+            let x: &[u8] = &x[x.iter().position(|c| *c != b'0').unwrap_or(x.len())..];
+            let y: &[u8] = &y[y.iter().position(|c| *c != b'0').unwrap_or(y.len())..];
+            if x.len() != y.len() {
+                return x.len().cmp(&y.len());
+            }
+        }
+        match x.cmp(y) {
+            Equal => {}
+            o => return o,
+        }
+    }
+    match (i >= a.len(), j >= b.len()) {
+        (true, true) => Equal,
+        (true, false) => Less,
+        (false, true) => Greater,
+        _ => Equal,
+    }
+}
+
+/// Compare two `[epoch:]version-release` strings the way rpm does.
+pub fn evr_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let split = |s: &str| -> (u64, String, String) {
+        let (epoch, rest) = s.split_once(':').map_or((0, s), |(e, r)| (e.parse().unwrap_or(0), r));
+        let (v, r) = rest.rsplit_once('-').map_or((rest.to_string(), String::new()), |(v, r)| (v.to_string(), r.to_string()));
+        (epoch, v, r)
+    };
+    let (ea, va, ra) = split(a);
+    let (eb, vb, rb) = split(b);
+    ea.cmp(&eb).then_with(|| rpmvercmp(&va, &vb)).then_with(|| rpmvercmp(&ra, &rb))
+}
+
+#[cfg(test)]
+mod vercmp_tests {
+    use super::*;
+    use std::cmp::Ordering::*;
+
+    #[test]
+    fn rpm_version_ordering() {
+        assert_eq!(rpmvercmp("1.0", "1.0"), Equal);
+        assert_eq!(rpmvercmp("1.0", "1.1"), Less);
+        assert_eq!(rpmvercmp("1.10", "1.9"), Greater);
+        assert_eq!(rpmvercmp("1.0a", "1.0"), Greater);
+        assert_eq!(rpmvercmp("1.0~rc1", "1.0"), Less);
+        assert_eq!(rpmvercmp("1.0^git1", "1.0"), Greater);
+        assert_eq!(rpmvercmp("1.0", "1.0.1"), Less);
+        assert_eq!(rpmvercmp("010", "10"), Equal);
+        assert_eq!(rpmvercmp("5a", "5.1"), Less);
+    }
+
+    #[test]
+    fn evr_ordering_uses_epoch_then_version_then_release() {
+        assert_eq!(evr_cmp("1:1.0-1", "2.0-1"), Greater);
+        assert_eq!(evr_cmp("1.0-1.smech1", "1.0-1.fc46"), Greater);
+        assert_eq!(evr_cmp("1.0-2", "1.0-10"), Less);
+        assert_eq!(evr_cmp("2.0-1", "2.0-1"), Equal);
+    }
+}
