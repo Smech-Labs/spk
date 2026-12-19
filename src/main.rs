@@ -25,6 +25,8 @@ struct Flags {
     yes: bool,
     dry_run: bool,
     cached: bool,
+    enable: Vec<String>,
+    disable: Vec<String>,
     rest: Vec<String>,
 }
 
@@ -35,6 +37,8 @@ fn parse_flags(args: &[String]) -> Flags {
             "-y" | "--yes" | "--assumeyes" => f.yes = true,
             "-n" | "--dry-run" | "--assumeno" => f.dry_run = true,
             "-C" | "--cached" | "--cacheonly" => f.cached = true,
+            _ if a.starts_with("--enablerepo=") => f.enable.push(a[13..].to_string()),
+            _ if a.starts_with("--disablerepo=") => f.disable.push(a[14..].to_string()),
             _ => f.rest.push(a.clone()),
         }
     }
@@ -57,8 +61,7 @@ Packages
   update               refresh repository metadata
   clean                delete downloaded packages
 
-Repositories and channels
-  channel [name]       show or set the channel: rolling (default) or rolling-testing
+Repositories
   repo list            show the repositories and which are active
   repo enable <name>   enable a repository
   repo disable <name>  disable a repository
@@ -67,6 +70,8 @@ Options
   -y, --yes            do not ask for confirmation
   -n, --dry-run        show what would happen, change nothing
   -C, --cached         use the cached metadata without contacting the repositories
+  --enablerepo=<id>    enable a repository for this run (comma-separated ids)
+  --disablerepo=<id>   disable a repository for this run (* means all)
 
 Repositories are standard .repo files in /etc/yum.repos.d/ (override: SPK_REPO_DIR).
 Environment: SPK_ROOT (target root, default /), SPK_REPO_DIR, SPK_CACHE_DIR.",
@@ -235,7 +240,6 @@ fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
 fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("list") | None => {
-            println!("Channel: {}\n", cfg.channel);
             for r in &cfg.repos {
                 println!("{:<26} {:<10} {}", r.name, if r.enabled { "active" } else { "disabled" }, r.baseurl);
             }
@@ -251,19 +255,11 @@ fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
     }
 }
 
-fn cmd_channel(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
-    match args.first() {
-        None => {
-            println!("{}", cfg.channel);
-            Ok(())
-        }
-        Some(c) if config::CHANNELS.contains(&c.as_str()) => {
-            config::set_channel(cfg, c)?;
-            println!("Channel set to {c}. Run 'spk upgrade' to move to its packages.");
-            Ok(())
-        }
-        Some(c) => Err(format!("unknown channel '{c}' (use one of: {})", config::CHANNELS.join(", "))),
-    }
+/// Read the repository files and apply --enablerepo/--disablerepo for this run.
+fn load(flags: &Flags) -> Result<config::Config, String> {
+    let mut cfg = config::load()?;
+    cfg.override_enabled(&flags.disable, &flags.enable)?;
+    Ok(cfg)
 }
 
 fn main() {
@@ -292,36 +288,35 @@ fn main() {
                 if flags.rest.is_empty() {
                     return Err("install what? Example: spk install kate".to_string());
                 }
-                run_transaction(&config::load()?, &root, &flags, Request::Install(flags.rest.clone()))
+                run_transaction(&load(&flags)?, &root, &flags, Request::Install(flags.rest.clone()))
             }
             "remove" | "del" | "erase" => {
                 if flags.rest.is_empty() {
                     return Err("remove what?".to_string());
                 }
-                run_transaction(&config::load()?, &root, &flags, Request::Erase(flags.rest.clone()))
+                run_transaction(&load(&flags)?, &root, &flags, Request::Erase(flags.rest.clone()))
             }
             "upgrade" | "update-all" => {
                 let req = if flags.rest.is_empty() { Request::UpgradeAll } else { Request::Update(flags.rest.clone()) };
-                run_transaction(&config::load()?, &root, &flags, req)
+                run_transaction(&load(&flags)?, &root, &flags, req)
             }
             "update" => {
-                let cfg = config::load()?;
+                let cfg = load(&flags)?;
                 let repos = repo::refresh(&cfg, &root)?;
                 for r in repos {
                     println!("{}: metadata is current", r.name);
                 }
                 Ok(())
             }
-            "search" => cmd_search(&config::load()?, &root, &flags),
-            "info" => cmd_info(&config::load()?, &root, &flags),
-            "list" => cmd_list(&config::load()?, &root, &flags),
+            "search" => cmd_search(&load(&flags)?, &root, &flags),
+            "info" => cmd_info(&load(&flags)?, &root, &flags),
+            "list" => cmd_list(&load(&flags)?, &root, &flags),
             "clean" => {
                 let bytes = fetch::clean(&util::cache_dir(&root))?;
                 println!("Removed {} of downloaded packages.", util::human(bytes));
                 Ok(())
             }
-            "channel" => cmd_channel(&mut config::load()?, &flags.rest),
-            "repo" => cmd_repo(&mut config::load()?, &flags.rest),
+            "repo" => cmd_repo(&mut load(&flags)?, &flags.rest),
             other => Err(format!("unknown command '{other}'. Try: spk help")),
         }
     })();
