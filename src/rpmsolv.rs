@@ -64,6 +64,9 @@ const SOLVER_SOLVABLE_ALL: Id = 0x06;
 const SOLVER_INSTALL: Id = 0x0100;
 const SOLVER_ERASE: Id = 0x0200;
 const SOLVER_UPDATE: Id = 0x0300;
+const SOLVER_DISTUPGRADE: Id = 0x0700;
+const SOLVER_FLAG_ALLOW_DOWNGRADE: c_int = 1;
+const SOLVER_FLAG_ALLOW_ARCHCHANGE: c_int = 2;
 const SOLVER_FLAG_ALLOW_VENDORCHANGE: c_int = 3;
 const REPO_EXTEND_SOLVABLES: c_int = 1 << 4;
 const REPO_USE_ROOTDIR: c_int = 1 << 5;
@@ -81,6 +84,7 @@ extern "C" {
     fn pool_set_installed(pool: *mut Pool, repo: *mut Repo);
     fn pool_createwhatprovides(pool: *mut Pool);
     fn pool_str2id(pool: *mut Pool, s: *const c_char, create: c_int) -> Id;
+    fn pool_evrcmp_str(pool: *mut Pool, evr1: *const c_char, evr2: *const c_char, mode: c_int) -> c_int;
     fn pool_lookup_str(pool: *mut Pool, entry: Id, keyname: Id) -> *const c_char;
     fn pool_lookup_num(pool: *mut Pool, entry: Id, keyname: Id, notfound: u64) -> u64;
     fn pool_lookup_checksum(pool: *mut Pool, entry: Id, keyname: Id, typep: *mut Id) -> *const c_char;
@@ -152,6 +156,11 @@ pub enum Request {
     Erase(Vec<String>),
     Update(Vec<String>),
     UpgradeAll,
+    /// Make the named packages (all when empty) match the repositories exactly, downgrading where the
+    /// repositories offer an older version (dnf distro-sync).
+    DistroSync(Vec<String>),
+    /// Move the named packages to the next older version the repositories offer.
+    Downgrade(Vec<String>),
 }
 
 /// One step of a solved transaction, in a safe install order.
@@ -313,17 +322,51 @@ pub fn query(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource])
     }
 }
 
+/// Every (name, evr, id) of the repositories (`installed` false) or of the installed database (true).
+unsafe fn solvables(pool: *mut Pool, spans: &[(c_int, c_int)]) -> Vec<(String, String, Id)> {
+    let mut out = Vec::new();
+    for (s, e) in spans {
+        for id in *s..*e {
+            if let Some(n) = lookup(pool, id, "solvable:name").filter(|n| !n.is_empty()) {
+                out.push((n, lookup(pool, id, "solvable:evr").unwrap_or_default(), id));
+            }
+        }
+    }
+    out
+}
+
+/// Turn what the user typed into a libsolv dependency: a name, a capability, or `name-version[-release]`.
+/// The second value says that a version was named (so an older package may be wanted).
+unsafe fn resolve_spec(pool: *mut Pool, available: &std::collections::HashSet<String>, token: &str) -> Result<(Id, bool), String> {
+    let plain = !token.contains(|c: char| c == '(' || c == '/' || c == ' ' || c == '=' || c == '<' || c == '>');
+    if plain && !available.contains(token) {
+        // name-version or name-version-release: try the split points from the right
+        for (i, _) in token.match_indices('-').collect::<Vec<_>>().into_iter().rev() {
+            let (name, ver) = (&token[..i], &token[i + 1..]);
+            if available.contains(name) {
+                let dep = format!("{name} = {ver}");
+                return Ok((testcase_str2dep(pool, cstr(&dep)?.as_ptr()), true));
+            }
+        }
+    }
+    Ok((testcase_str2dep(pool, cstr(token)?.as_ptr()), false))
+}
+
 /// Solve `request` against `repos` and the RPM database under `root` (when `read_installed`), for `arch`.
 pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], request: &Request) -> Result<Vec<Step>, String> {
     unsafe {
-        let (pool, ranges, _) = load_pool(root, read_installed, arch, repos)?;
+        let (pool, ranges, inst) = load_pool(root, read_installed, arch, repos)?;
+        let repo_spans: Vec<(c_int, c_int)> = ranges.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let available: std::collections::HashSet<String> = solvables(pool, &repo_spans).into_iter().map(|(n, _, _)| n).collect();
+        let mut allow_downgrade = false;
 
         let mut job = Queue { elements: std::ptr::null_mut(), count: 0, alloc: std::ptr::null_mut(), left: 0 };
         queue_init(&mut job);
         match request {
             Request::Install(names) => {
                 for n in names {
-                    let id = testcase_str2dep(pool, cstr(n)?.as_ptr());
+                    let (id, versioned) = resolve_spec(pool, &available, n)?;
+                    allow_downgrade |= versioned;
                     queue_insert2(&mut job, job.count, SOLVER_INSTALL | SOLVER_SOLVABLE_PROVIDES, id);
                 }
             }
@@ -340,11 +383,42 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
                 }
             }
             Request::UpgradeAll => queue_insert2(&mut job, job.count, SOLVER_UPDATE | SOLVER_SOLVABLE_ALL, 0),
+            Request::DistroSync(names) => {
+                allow_downgrade = true;
+                if names.is_empty() {
+                    queue_insert2(&mut job, job.count, SOLVER_DISTUPGRADE | SOLVER_SOLVABLE_ALL, 0);
+                }
+                for n in names {
+                    let id = pool_str2id(pool, cstr(n)?.as_ptr(), 1);
+                    queue_insert2(&mut job, job.count, SOLVER_DISTUPGRADE | SOLVER_SOLVABLE_NAME, id);
+                }
+            }
+            Request::Downgrade(names) => {
+                allow_downgrade = true;
+                let installed: Vec<(String, String, Id)> = inst.map(|(s, e)| solvables(pool, &[(s, e)])).unwrap_or_default();
+                let offered = solvables(pool, &repo_spans);
+                for n in names {
+                    let cur = installed.iter().find(|(name, _, _)| name == n).ok_or(format!("{n} is not installed"))?;
+                    let mut older: Vec<&(String, String, Id)> = offered
+                        .iter()
+                        .filter(|(name, evr, _)| name == n && pool_evrcmp_str(pool, cstr(evr).unwrap().as_ptr(), cstr(&cur.1).unwrap().as_ptr(), 0) < 0)
+                        .collect();
+                    older.sort_by(|a, b| pool_evrcmp_str(pool, cstr(&a.1).unwrap().as_ptr(), cstr(&b.1).unwrap().as_ptr(), 0).cmp(&0));
+                    let target = older.last().ok_or(format!("no older version of {n} is available"))?;
+                    let dep = format!("{n} = {}", target.1);
+                    let id = testcase_str2dep(pool, cstr(&dep)?.as_ptr());
+                    queue_insert2(&mut job, job.count, SOLVER_INSTALL | SOLVER_SOLVABLE_PROVIDES, id);
+                }
+            }
         }
 
         let solv = solver_create(pool);
         // Rebuilt packages may carry a different vendor string than the ones installed from elsewhere.
         solver_set_flag(solv, SOLVER_FLAG_ALLOW_VENDORCHANGE, 1);
+        if allow_downgrade {
+            solver_set_flag(solv, SOLVER_FLAG_ALLOW_DOWNGRADE, 1);
+            solver_set_flag(solv, SOLVER_FLAG_ALLOW_ARCHCHANGE, 1);
+        }
         let problems = solver_solve(solv, &mut job);
         if problems != 0 {
             let raw = testcase_solverresult(solv, TESTCASE_RESULT_PROBLEMS);
@@ -575,6 +649,34 @@ mod tests {
         let p = repo_file("missing", &[pkg("app", "1", "1", &[("ghost", "", "")], &[])]);
         let r = plan("/", false, "x86_64", &[repo(p)], &Request::Install(vec!["app".into()]));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn name_version_and_name_version_release_select_a_version() {
+        let p = repo_file("versions", &[pkg("lib", "1.0", "1", &[], &[]), pkg("lib", "1.1", "1", &[], &[]), pkg("my-tool", "2.0", "3", &[], &[])]);
+        let one = |spec: &str| {
+            plan("/", false, "x86_64", &[repo(p.clone())], &Request::Install(vec![spec.into()])).expect("plan failed").remove(0).evr
+        };
+        assert_eq!(one("lib"), "1.1-1");
+        assert_eq!(one("lib-1.0"), "1.0-1");
+        assert_eq!(one("lib-1.0-1"), "1.0-1");
+        // a dash in the package name must not confuse the split
+        assert_eq!(one("my-tool"), "2.0-3");
+        assert_eq!(one("my-tool-2.0"), "2.0-3");
+    }
+
+    #[test]
+    fn several_packages_install_in_one_transaction() {
+        let p = repo_file("several", &[pkg("a", "1", "1", &[("lib", "GE", "1")], &[]), pkg("b", "1", "1", &[("lib", "GE", "1")], &[]), pkg("lib", "1", "1", &[], &[])]);
+        let r = names(plan("/", false, "x86_64", &[repo(p)], &Request::Install(vec!["a".into(), "b".into()])));
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.iter().filter(|n| *n == "lib").count(), 1);
+    }
+
+    #[test]
+    fn one_unknown_name_fails_the_whole_request() {
+        let p = repo_file("one-bad", &[pkg("a", "1", "1", &[], &[])]);
+        assert!(plan("/", false, "x86_64", &[repo(p)], &Request::Install(vec!["a".into(), "nothing".into()])).is_err());
     }
 
     #[test]

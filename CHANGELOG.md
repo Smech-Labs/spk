@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.7.1 (in progress)
+
+Release criterion (Smech): Plasma Discover recognizes spk, picks it as a backend and installs Firefox.
+
+Done so far:
+- `spk distro-sync [pkg...]` makes packages match the repositories exactly, downgrading where they offer an older
+  version (dnf distro-sync). `spk downgrade <pkg>...` moves to the next older version.
+- `spk install name-version` and `name-version-release` select a version; an older one is installed as a downgrade.
+- Tested: several packages in one `install`, one unknown name failing the whole command, upgrade not downgrading.
+
+To do: the Plasma Discover backend.
+
 ## 2.7.0.2
 
 spk is universal: no channels, no built-in repositories.

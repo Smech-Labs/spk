@@ -53,13 +53,17 @@ mkrpm libfoo 1.1 "A test library"
 cp $top/RPMS/noarch/libfoo-1.1-*.rpm $W/libfoo-1.1.rpm
 mkrpm smechos-release 1.0 "Release files (protected)"
 cp $top/RPMS/noarch/smechos-release-1.0-*.rpm $W/smechos-release-1.0.rpm
+mkrpm tool-a 1.0 "Tool A"
+cp $top/RPMS/noarch/tool-a-1.0-*.rpm $W/tool-a-1.0.rpm
+mkrpm tool-b 1.0 "Tool B"
+cp $top/RPMS/noarch/tool-b-1.0-*.rpm $W/tool-b-1.0.rpm
 mkrpm unsigned-thing 1.0 "A package nobody signed"
 cp $top/RPMS/noarch/unsigned-thing-1.0-*.rpm $W/unsigned-thing-1.0.rpm
-sign $W/smechos-release-1.0.rpm $W/libfoo-1.0.rpm $W/libfoo-1.1.rpm $W/app-1.0.rpm
+sign $W/smechos-release-1.0.rpm $W/libfoo-1.0.rpm $W/libfoo-1.1.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm
 
 R=$W/repo
 mkdir -p $R/rolling $R/rolling-testing
-cp $W/libfoo-1.0.rpm $W/app-1.0.rpm $W/unsigned-thing-1.0.rpm $W/smechos-release-1.0.rpm $R/rolling/
+cp $W/libfoo-1.0.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm $W/unsigned-thing-1.0.rpm $W/smechos-release-1.0.rpm $R/rolling/
 cp $W/libfoo-1.1.rpm $W/app-1.0.rpm $R/rolling-testing/
 for d in rolling rolling-testing; do
   # spk expands $basearch, so each repository holds a directory per architecture.
@@ -140,6 +144,25 @@ check "upgrade moves to the testing build" S -y upgrade
 check "libfoo is now 1.1" rpm --root $SPK_ROOT -q libfoo-1.1
 check "switch back: enable rolling" S repo enable rolling
 check "switch back: disable rolling-testing" S repo disable rolling-testing
+
+echo "== several packages at once, versions and downgrades"
+refuse "an unknown name fails the whole command" S -y install tool-a nope
+refuse "and nothing was installed" rpm --root $SPK_ROOT -q tool-a
+check "two packages install in one command" S -y install tool-a tool-b
+check "both are installed" rpm --root $SPK_ROOT -q tool-a tool-b
+check "upgrade leaves a newer installed package alone" S -y upgrade
+check "libfoo is still 1.1" rpm --root $SPK_ROOT -q libfoo-1.1
+check "distro-sync downgrades to what the repositories offer" S -y distro-sync
+check "libfoo is 1.0 again" rpm --root $SPK_ROOT -q libfoo-1.0
+check "enable rolling-testing again" S repo enable rolling-testing
+check "install libfoo-1.1 by version" S -y install libfoo-1.1
+check "libfoo is 1.1" rpm --root $SPK_ROOT -q libfoo-1.1
+check "downgrade moves to the next older version" S -y downgrade libfoo
+check "libfoo is 1.0" rpm --root $SPK_ROOT -q libfoo-1.0
+check "install libfoo-1.1-1 by name-version-release" bash -c "$SPK -y install libfoo-1.1-1.smech1 || $SPK -y install libfoo-1.1-1"
+check "install an older version explicitly" S -y install libfoo-1.0
+refuse "downgrade with nothing older is refused" S -y downgrade tool-a
+check "disable rolling-testing" S repo disable rolling-testing
 
 echo "== remove"
 check "remove app" S -y remove app

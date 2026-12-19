@@ -52,9 +52,11 @@ fn usage() {
 Usage: spk <command> [options]
 
 Packages
-  install <pkg>...     install packages and what they need
+  install <pkg>...     install packages and what they need (name, name-version or name-version-release)
   remove <pkg>...      remove packages (and what needs them)
   upgrade [<pkg>...]   upgrade the named packages, or everything
+  distro-sync [<pkg>...] make the packages (default: all) match the repositories exactly, downgrading if needed
+  downgrade <pkg>...   move packages to the next older version the repositories offer
   search <text>        search names and summaries
   info <pkg>           show details of a package
   list [available|all] installed packages (default), or the ones the repositories offer
@@ -299,6 +301,13 @@ fn main() {
             "upgrade" | "update-all" => {
                 let req = if flags.rest.is_empty() { Request::UpgradeAll } else { Request::Update(flags.rest.clone()) };
                 run_transaction(&load(&flags)?, &root, &flags, req)
+            }
+            "distro-sync" | "distrosync" | "sync" => run_transaction(&load(&flags)?, &root, &flags, Request::DistroSync(flags.rest.clone())),
+            "downgrade" => {
+                if flags.rest.is_empty() {
+                    return Err("downgrade what?".to_string());
+                }
+                run_transaction(&load(&flags)?, &root, &flags, Request::Downgrade(flags.rest.clone()))
             }
             "update" => {
                 let cfg = load(&flags)?;
