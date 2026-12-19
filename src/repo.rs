@@ -97,6 +97,87 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
 }
 
+/// The origin a catalog declares (`<components origin="...">`); it names the icon directory AppStream looks in.
+/// The compression of a catalog file, from its name: `gz`, `zst` or `xz` (anything else is not accepted).
+fn catalog_ext(href: &str) -> Option<&'static str> {
+    match util::file_name(href).rsplit('.').next()? {
+        "gz" => Some("gz"),
+        "zst" => Some("zst"),
+        "xz" => Some("xz"),
+        _ => None,
+    }
+}
+
+fn catalog_origin(file: &Path, ext: &str) -> Option<String> {
+    let tool = match ext {
+        "gz" => "gzip",
+        "zst" => "zstd",
+        "xz" => "xz",
+        _ => return None,
+    };
+    let out = Command::new(tool).arg("-dc").arg(file).output().ok()?;
+    let head = String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(4096)]).into_owned();
+    let rest = &head[head.find("origin=\"")? + 8..];
+    let origin = rest.split('"').next()?.to_string();
+    let plain = !origin.is_empty() && origin.len() < 100 && origin.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-');
+    plain.then_some(origin)
+}
+
+/// Download, verify and install one data file of the repository metadata (a checksum from repomd.xml is required).
+fn fetch_verified(base: &str, dir: &Path, e: &DataEntry) -> Result<PathBuf, String> {
+    let dest = dir.join(util::file_name(&e.href));
+    let ok = dest.exists() && !e.checksum.is_empty() && util::hash_file(&e.checksum_type, &dest).map(|h| h == e.checksum).unwrap_or(false);
+    if !ok {
+        fetch(&format!("{base}/{}", e.href), &dest)?;
+        if e.checksum.is_empty() {
+            return Err(format!("the metadata lists no checksum for {}", e.href));
+        }
+        let got = util::hash_file(&e.checksum_type, &dest)?;
+        if got != e.checksum {
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("checksum mismatch for {} (expected {}, got {got})", e.href, e.checksum));
+        }
+    }
+    Ok(dest)
+}
+
+/// The AppStream catalog of a repository (repomd.xml data types `appstream` and `appstream-icons`, as RPM
+/// repositories have published them for years) goes where Discover and other software centers look for it:
+/// `/var/cache/swcatalog/xml/spk-<repo>.xml.gz` and `/var/cache/swcatalog/icons/<origin>/`. A catalog problem
+/// never fails the update: the packages work without it, only the application listing is missing.
+fn install_catalog(repo: &Repo, entries: &[DataEntry], base: &str, dir: &Path, root: &str) {
+    let swcatalog = util::under(root, "/var/cache/swcatalog");
+    let xml_dir = swcatalog.join("xml");
+    // an earlier catalog of this repository, whatever its compression, goes first
+    for ext in ["gz", "zst", "xz"] {
+        let _ = std::fs::remove_file(xml_dir.join(format!("spk-{}.xml.{ext}", repo.name)));
+    }
+    let Some(xml) = entries.iter().find(|e| e.kind == "appstream") else {
+        return; // the repository has no catalog
+    };
+    let result = (|| -> Result<(), String> {
+        let ext = catalog_ext(&xml.href).ok_or("the catalog is neither gz, zst nor xz compressed")?;
+        let xml_dest = xml_dir.join(format!("spk-{}.xml.{ext}", repo.name));
+        let file = fetch_verified(base, dir, xml)?;
+        std::fs::create_dir_all(&xml_dir).map_err(|e| e.to_string())?;
+        std::fs::copy(&file, &xml_dest).map_err(|e| format!("cannot write {}: {e}", xml_dest.display()))?;
+        if let Some(icons) = entries.iter().find(|e| e.kind == "appstream-icons") {
+            let origin = catalog_origin(&file, ext).ok_or("the catalog has no usable origin (or its decompressor is missing); icons skipped")?;
+            let tarball = fetch_verified(base, dir, icons)?;
+            let target = swcatalog.join("icons").join(&origin);
+            let _ = std::fs::remove_dir_all(&target);
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            let mut c = Command::new("tar");
+            c.arg("-xf").arg(&tarball).arg("-C").arg(&target).arg("--no-same-owner").arg("--no-same-permissions");
+            util::run(&mut c, "unpacking the catalog icons")?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!("spk: warning: the application catalog of '{}' was not installed: {e}", repo.name);
+    }
+}
+
 /// Make sure the cached metadata of `repo` is current and verified; return the files for the solver.
 fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
     let base = expand(&repo.baseurl);
@@ -151,6 +232,7 @@ fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
             }
         }
     }
+    install_catalog(repo, &entries, &base, &dir, root);
     Ok(RepoSource {
         name: repo.name.clone(),
         baseurl: base,
@@ -238,5 +320,19 @@ mod tests {
     #[test]
     fn garbage_gives_no_entries() {
         assert!(parse_repomd("not xml at all").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_compression_comes_from_the_file_name() {
+        assert_eq!(catalog_ext("repodata/abc-appstream.xml.gz"), Some("gz"));
+        assert_eq!(catalog_ext("repodata/abc-catalog.xml.zst"), Some("zst"));
+        assert_eq!(catalog_ext("repodata/abc-catalog.xml.xz"), Some("xz"));
+        assert_eq!(catalog_ext("repodata/abc-catalog.xml"), None);
+        assert_eq!(catalog_ext("repodata/abc-catalog.xml.bz2"), None);
     }
 }

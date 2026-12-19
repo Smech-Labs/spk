@@ -61,6 +61,20 @@ mkrpm unsigned-thing 1.0 "A package nobody signed"
 cp $top/RPMS/noarch/unsigned-thing-1.0-*.rpm $W/unsigned-thing-1.0.rpm
 sign $W/smechos-release-1.0.rpm $W/libfoo-1.0.rpm $W/libfoo-1.1.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm
 
+mkdir -p $W/icons-src/64x64 && printf 'png' > $W/icons-src/64x64/app.png && tar -czf $W/icons.tar.gz -C $W/icons-src .
+cat > $W/catalog.xml <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.16" origin="spk-e2e">
+  <component type="desktop-application">
+    <id>org.example.app</id>
+    <name>Test application</name>
+    <summary>An application in the catalog</summary>
+    <pkgname>app</pkgname>
+    <icon type="cached" width="64" height="64">app.png</icon>
+  </component>
+</components>
+XML
+gzip -kf $W/catalog.xml
 R=$W/repo
 mkdir -p $R/rolling $R/rolling-testing
 cp $W/libfoo-1.0.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm $W/unsigned-thing-1.0.rpm $W/smechos-release-1.0.rpm $R/rolling/
@@ -69,6 +83,9 @@ for d in rolling rolling-testing; do
   # spk expands $basearch, so each repository holds a directory per architecture.
   mkdir -p $R/$d/$(uname -m); mv $R/$d/*.rpm $R/$d/$(uname -m)/
   createrepo_c -q $R/$d/$(uname -m)
+  # the AppStream catalog, as RPM repositories carry it: repomd data types appstream and appstream-icons
+  modifyrepo_c --compress-type=gz --mdtype=appstream $W/catalog.xml.gz $R/$d/$(uname -m)/repodata >/dev/null
+  modifyrepo_c --compress-type=gz --mdtype=appstream-icons $W/icons.tar.gz $R/$d/$(uname -m)/repodata >/dev/null
   gpg --batch --yes --detach-sign --armor -o $R/$d/$(uname -m)/repodata/repomd.xml.asc $R/$d/$(uname -m)/repodata/repomd.xml
 done
 
@@ -115,6 +132,8 @@ check "disable it again" S repo disable vendor
 
 echo "== install"
 check "update fetches and verifies metadata" S update
+check "update installs the AppStream catalog" test -s $SPK_ROOT/var/cache/swcatalog/xml/spk-rolling.xml.gz && gzip -t $SPK_ROOT/var/cache/swcatalog/xml/spk-rolling.xml.gz
+check "and its icons under the catalog origin" test -f $SPK_ROOT/var/cache/swcatalog/icons/spk-e2e/64x64/app.png
 check "search finds a package by summary" bash -c "$SPK search 'test application' | grep -q '^app\.'"
 check "info shows the license" bash -c "$SPK info app | grep -q 'License:     MIT'"
 check "dry run changes nothing" S -n install app

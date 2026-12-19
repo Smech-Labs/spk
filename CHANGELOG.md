@@ -10,7 +10,13 @@ Done so far:
 - `spk install name-version` and `name-version-release` select a version; an older one is installed as a downgrade.
 - Tested: several packages in one `install`, one unknown name failing the whole command, upgrade not downgrading.
 
-To do: the Plasma Discover backend.
+- `--json` output for front ends (queries print arrays, transactions print JSON lines); `list updates`.
+- `spk update` installs the repository's AppStream catalog (repomd data types `appstream` and `appstream-icons`) into
+  `/var/cache/swcatalog`, so software centers can list applications.
+- RPM-style version comparison; JSON listings show the newest version of each package.
+
+To do: the Plasma Discover backend is in `github.com/Smech-Labs/smechos-discover-spk` and passes its tests; the install
+test in a real session (Discover installs Firefox) is what is left.
 
 ## 2.7.0.2
 
