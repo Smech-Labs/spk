@@ -179,7 +179,7 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
         return Err("changing the system needs root; run it with sudo".to_string());
     }
     if !confirm(flags) {
-        return Err("cancelled".to_string());
+        return Err("canceled".to_string());
     }
     let cache = util::cache_dir(root);
     if !json::on() {
