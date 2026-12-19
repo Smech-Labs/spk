@@ -1,10 +1,9 @@
 [package]
 name = "spk"
-version = "2.7.0"
+version = "2.7.0+1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/Smech-Labs/spk"
 
 [dependencies]
-yaml-rust2 = { version = "0.13", default-features = false }

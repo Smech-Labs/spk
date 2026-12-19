@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.7.0.1
+
+Repository configuration is now universal.
+
+- Repositories are standard `.repo` files (every `*.repo` in `/etc/yum.repos.d/`, `SPK_REPO_DIR` overrides), the
+  format dnf and yum use, so any vendor repository works as it is. The spk-specific `/etc/spk-repo-conf.yaml`
+  and `SPK_REPO_CONF` are gone, and so is the YAML dependency.
+- The channel is which of `rolling` and `rolling-testing` is enabled; `spk channel` and `spk repo enable|disable`
+  edit `enabled=` in the file that defines the repository and leave the rest of the file alone.
+- Without any `.repo` file the two SmechOS repositories are built in.
+- `$releasever` is expanded (VERSION_ID of the system, or `rolling`). Repositories that only have a `metalink` or
+  `mirrorlist` are refused with a clear message.
+- Cargo wants three-part versions, so 2.7.0.1 is `2.7.0+1` in Cargo.toml and is shown as 2.7.0.1.
+
 ## 2.7.0
 
 spk now manages RPM packages. This is a breaking change: the `.spkg` format,
