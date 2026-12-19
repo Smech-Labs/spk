@@ -102,8 +102,7 @@ WRAP
 chmod +x $W/spk-wrap; SPK=$W/spk-wrap
 S() { "$SPK" "$@"; }
 
-echo "== channels and repositories"
-check "channel is rolling by default" bash -c "[ \"\$($SPK channel)\" = rolling ]"
+echo "== repositories"
 check "repo list shows both repositories" bash -c "$SPK repo list | grep -q rolling-testing"
 check "repo list shows a repository from another .repo file" bash -c "$SPK repo list | grep -q vendor"
 check "enable edits that repo file" S repo enable vendor
@@ -132,11 +131,15 @@ cp -r $R/rolling $W/tampered; sed -i 's/<revision>/<revision>9/' $W/tampered/$(u
 mkdir -p $W/repos-tampered; sed "s#file://$R/rolling/#file://$W/tampered/#" $W/repos.d/smechos.repo > $W/repos-tampered/smechos.repo
 refuse "tampered repository metadata is refused" env SPK_REPO_DIR=$W/repos-tampered SPK_CACHE_DIR=$W/cache2 "$SPK" update
 
-echo "== channels: testing carries the newer library"
-check "switch to rolling-testing" S channel rolling-testing
+echo "== switching repositories: testing carries the newer library"
+check "--enablerepo applies for one run" bash -c "$SPK --enablerepo=vendor repo list | grep vendor | grep -q active"
+refuse "an unknown repository id is refused" S --enablerepo=nope repo list
+check "disable rolling" S repo disable rolling
+check "enable rolling-testing" S repo enable rolling-testing
 check "upgrade moves to the testing build" S -y upgrade
 check "libfoo is now 1.1" rpm --root $SPK_ROOT -q libfoo-1.1
-check "switch back to rolling" S channel rolling
+check "switch back: enable rolling" S repo enable rolling
+check "switch back: disable rolling-testing" S repo disable rolling-testing
 
 echo "== remove"
 check "remove app" S -y remove app

@@ -17,25 +17,15 @@ spk clean                 # delete downloaded packages
 Options: `-y` (no questions), `-n` (show only), `-C` (use cached metadata).
 `SPK_ROOT=/mnt/target spk install ...` installs into another root.
 
-## Channels
+## Repositories
 
-A system follows one channel:
-
-| Channel           | Repository        |
-| ----------------- | ----------------- |
-| `rolling`         | `rolling`         |
-| `rolling-testing` | `rolling-testing` |
-
-`spk channel` shows it, `spk channel rolling-testing` switches (it enables one repository and disables the
-other). `spk repo list` shows what is active.
-
-## Repository configuration
-
-Repositories are standard `.repo` files, the format dnf and yum read: every `*.repo` in `/etc/yum.repos.d/`
-(override the directory with `SPK_REPO_DIR`). Any repository works, ours or a vendor's. Supported keys: `name`,
+spk is not tied to any distribution or repository layout. Repositories are standard `.repo` files, the format dnf
+and yum read: every `*.repo` in `/etc/yum.repos.d/` (override the directory with `SPK_REPO_DIR`). There are no
+built-in repositories and no channels: what the files describe is what spk uses. `spk repo list` shows them,
+`spk repo enable|disable <id>` edits `enabled=` in the file that defines one, and `--enablerepo=<id>` and
+`--disablerepo=<id>` (`*` for all) change it for a single run. Supported keys: `name`,
 `baseurl`, `enabled`, `priority`, `gpgkey`, `gpgcheck` (default on), `repo_gpgcheck`; `$basearch` and
-`$releasever` are expanded. `metalink` and `mirrorlist` are not supported yet. SmechOS ships `smechos.repo`;
-without any `.repo` file spk uses the same two definitions built in.
+`$releasever` are expanded. `metalink` and `mirrorlist` are not supported yet. SmechOS ships its repositories as `smechos.repo`, like any other distribution would.
 
 ## Trust
 

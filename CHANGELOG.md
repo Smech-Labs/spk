@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.7.0.2
+
+spk is universal: no channels, no built-in repositories.
+
+- The `spk channel` command is gone, and so are the built-in `rolling` and `rolling-testing` definitions. spk uses
+  whatever the `.repo` files describe, so any repository layout works, SmechOS's or not. SmechOS ships `smechos.repo`
+  like any distribution ships its repository files; moving between its repositories is `spk repo enable|disable`.
+- New options like dnf's: `--enablerepo=<id>` and `--disablerepo=<id>` (`*` for all, comma-separated) change the
+  enabled repositories for one run.
+- With no `.repo` files spk says that no repository is enabled instead of assuming SmechOS.
+- Cargo wants three-part versions, so 2.7.0.2 is `2.7.0+2` in Cargo.toml and is shown as 2.7.0.2.
+
 ## 2.7.0.1
 
 Repository configuration is now universal.
