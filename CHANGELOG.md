@@ -17,6 +17,9 @@ Done so far:
 - **Naming (JSON change):** SmechOS writes RPM's Epoch:Version-Release as RPMEVR, because EVR means Evert in SmechOS. In `--json`
   output the key `evr` is now `rpmevr`, in packages and in plan steps. The code follows (`rpmevr_cmp`, the `rpmevr` fields).
   libsolv's own `solvable:evr` key is not ours and keeps its name. Front ends that read `evr` (the Discover backend) must read `rpmevr`.
+- `--only-repo=<id>` solves against one repository alone (disables the others for the run). Used for a snapshot pivot or an
+  Evert: `spk distro-sync --only-repo=<snapshot>` cannot be outvoted by a higher build in another repository.
+- `--allowerasing` lets the solver remove installed packages to resolve a conflict (spk's protected packages are still refused).
 
 To do: the Plasma Discover backend is in `github.com/Smech-Labs/smechos-discover-spk` and passes its tests; the install
 test in a real session (Discover installs Firefox) is what is left.

@@ -27,6 +27,8 @@ struct Flags {
     dry_run: bool,
     cached: bool,
     json: bool,
+    allow_erasing: bool,
+    only_repo: Option<String>,
     enable: Vec<String>,
     disable: Vec<String>,
     rest: Vec<String>,
@@ -40,6 +42,8 @@ fn parse_flags(args: &[String]) -> Flags {
             "-n" | "--dry-run" | "--assumeno" => f.dry_run = true,
             "-C" | "--cached" | "--cacheonly" => f.cached = true,
             "--json" => f.json = true,
+            "--allowerasing" => f.allow_erasing = true,
+            _ if a.starts_with("--only-repo=") => f.only_repo = Some(a[12..].to_string()),
             _ if a.starts_with("--enablerepo=") => f.enable.push(a[13..].to_string()),
             _ if a.starts_with("--disablerepo=") => f.disable.push(a[14..].to_string()),
             _ => f.rest.push(a.clone()),
@@ -78,6 +82,8 @@ Options
   --json               machine-readable output (arrays for queries, JSON lines for transactions)
   --enablerepo=<id>    enable a repository for this run (comma-separated ids)
   --disablerepo=<id>   disable a repository for this run (* means all)
+  --only-repo=<id>     solve against this repository alone (for a snapshot: spk distro-sync --only-repo=snappy)
+  --allowerasing       let the solver remove installed packages to resolve a conflict
 
 Repositories are standard .repo files in /etc/yum.repos.d/ (override: SPK_REPO_DIR).
 Environment: SPK_ROOT (target root, default /), SPK_REPO_DIR, SPK_CACHE_DIR.",
@@ -344,7 +350,11 @@ fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
 /// Read the repository files and apply --enablerepo/--disablerepo for this run.
 fn load(flags: &Flags) -> Result<config::Config, String> {
     let mut cfg = config::load()?;
-    cfg.override_enabled(&flags.disable, &flags.enable)?;
+    match &flags.only_repo {
+        Some(id) => cfg.override_enabled(&["*".to_string()], &[id.clone()])?,
+        None => cfg.override_enabled(&flags.disable, &flags.enable)?,
+    }
+    rpmsolv::set_allow_erasing(flags.allow_erasing);
     Ok(cfg)
 }
 

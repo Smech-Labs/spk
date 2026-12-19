@@ -181,6 +181,13 @@ check "libfoo is 1.0" rpm --root $SPK_ROOT -q libfoo-1.0
 check "install libfoo-1.1-1 by name-version-release" bash -c "$SPK -y install libfoo-1.1-1.smech1 || $SPK -y install libfoo-1.1-1"
 check "install an older version explicitly" S -y install libfoo-1.0
 refuse "downgrade with nothing older is refused" S -y downgrade tool-a
+check "--only-repo leaves just that repository active" bash -c "$SPK --only-repo=rolling repo list | grep -c active | grep -qx 1"
+refuse "--only-repo with an unknown id is refused" S --only-repo=nope repo list
+check "a solve against rolling-testing alone upgrades libfoo" S -y --only-repo=rolling-testing upgrade libfoo
+check "libfoo is 1.1 from the testing repository" rpm --root $SPK_ROOT -q libfoo-1.1
+check "distro-sync against rolling alone goes back (the snapshot case)" S -y --only-repo=rolling distro-sync
+check "libfoo is 1.0 again after the single-repository sync" rpm --root $SPK_ROOT -q libfoo-1.0
+check "--allowerasing is accepted" S -n --allowerasing upgrade
 check "disable rolling-testing" S repo disable rolling-testing
 
 echo "== json interface (for Discover and other front ends)"

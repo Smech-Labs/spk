@@ -68,6 +68,14 @@ const SOLVER_DISTUPGRADE: Id = 0x0700;
 const SOLVER_FLAG_ALLOW_DOWNGRADE: c_int = 1;
 const SOLVER_FLAG_ALLOW_ARCHCHANGE: c_int = 2;
 const SOLVER_FLAG_ALLOW_VENDORCHANGE: c_int = 3;
+const SOLVER_FLAG_ALLOW_UNINSTALL: c_int = 4;
+
+static ALLOW_ERASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--allowerasing`: let the solver remove installed packages to resolve a conflict.
+pub fn set_allow_erasing(on: bool) {
+    ALLOW_ERASING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 const REPO_EXTEND_SOLVABLES: c_int = 1 << 4;
 const REPO_USE_ROOTDIR: c_int = 1 << 5;
 const TESTCASE_RESULT_PROBLEMS: c_int = 1 << 1;
@@ -418,6 +426,9 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
         if allow_downgrade {
             solver_set_flag(solv, SOLVER_FLAG_ALLOW_DOWNGRADE, 1);
             solver_set_flag(solv, SOLVER_FLAG_ALLOW_ARCHCHANGE, 1);
+        }
+        if ALLOW_ERASING.load(std::sync::atomic::Ordering::Relaxed) {
+            solver_set_flag(solv, SOLVER_FLAG_ALLOW_UNINSTALL, 1);
         }
         let problems = solver_solve(solv, &mut job);
         if problems != 0 {
