@@ -168,7 +168,7 @@ pub enum Request {
 pub struct Step {
     pub action: Action,
     pub name: String,
-    pub evr: String,
+    pub rpmevr: String,
     pub arch: String,
     /// The repository the package comes from; empty for erases.
     pub repo: String,
@@ -183,7 +183,7 @@ pub struct Step {
 
 impl Step {
     pub fn nevra(&self) -> String {
-        format!("{}-{}.{}", self.name, self.evr, self.arch)
+        format!("{}-{}.{}", self.name, self.rpmevr, self.arch)
     }
     pub fn url(&self) -> String {
         format!("{}/{}", self.baseurl.trim_end_matches('/'), self.location)
@@ -271,7 +271,7 @@ unsafe fn load_pool(root: &str, read_installed: bool, arch: &str, repos: &[RepoS
 #[derive(Clone, Debug)]
 pub struct Pkg {
     pub name: String,
-    pub evr: String,
+    pub rpmevr: String,
     pub arch: String,
     pub repo: String,
     pub installed: bool,
@@ -304,7 +304,7 @@ pub fn query(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource])
                 }
                 out.push(Pkg {
                     name,
-                    evr: lookup(pool, id, "solvable:evr").unwrap_or_default(),
+                    rpmevr: lookup(pool, id, "solvable:evr").unwrap_or_default(),
                     arch: lookup(pool, id, "solvable:arch").unwrap_or_default(),
                     repo: repo.clone(),
                     installed,
@@ -322,7 +322,7 @@ pub fn query(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource])
     }
 }
 
-/// Every (name, evr, id) of the repositories (`installed` false) or of the installed database (true).
+/// Every (name, rpmevr, id) of the repositories (`installed` false) or of the installed database (true).
 unsafe fn solvables(pool: *mut Pool, spans: &[(c_int, c_int)]) -> Vec<(String, String, Id)> {
     let mut out = Vec::new();
     for (s, e) in spans {
@@ -401,7 +401,7 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
                     let cur = installed.iter().find(|(name, _, _)| name == n).ok_or(format!("{n} is not installed"))?;
                     let mut older: Vec<&(String, String, Id)> = offered
                         .iter()
-                        .filter(|(name, evr, _)| name == n && pool_evrcmp_str(pool, cstr(evr).unwrap().as_ptr(), cstr(&cur.1).unwrap().as_ptr(), 0) < 0)
+                        .filter(|(name, rpmevr, _)| name == n && pool_evrcmp_str(pool, cstr(rpmevr).unwrap().as_ptr(), cstr(&cur.1).unwrap().as_ptr(), 0) < 0)
                         .collect();
                     older.sort_by(|a, b| pool_evrcmp_str(pool, cstr(&a.1).unwrap().as_ptr(), cstr(&b.1).unwrap().as_ptr(), 0).cmp(&0));
                     let target = older.last().ok_or(format!("no older version of {n} is available"))?;
@@ -448,7 +448,7 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
                 _ => continue,
             };
             let name = lookup(pool, id, "solvable:name").unwrap_or_default();
-            let evr = lookup(pool, id, "solvable:evr").unwrap_or_default();
+            let rpmevr = lookup(pool, id, "solvable:evr").unwrap_or_default();
             let arch = lookup(pool, id, "solvable:arch").unwrap_or_default();
             let (mut repo_name, mut baseurl) = (String::new(), String::new());
             if action != Action::Erase {
@@ -475,7 +475,7 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
                 String::new()
             } else {
                 let file = lookup(pool, id, "solvable:mediafile")
-                    .unwrap_or_else(|| format!("{}-{}.{}.rpm", name, evr.split_once(':').map_or(evr.as_str(), |(_, v)| v), arch));
+                    .unwrap_or_else(|| format!("{}-{}.{}.rpm", name, rpmevr.split_once(':').map_or(rpmevr.as_str(), |(_, v)| v), arch));
                 match lookup(pool, id, "solvable:mediadir") {
                     Some(dir) if !dir.is_empty() => format!("{dir}/{file}"),
                     _ => file,
@@ -484,7 +484,7 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
             out.push(Step {
                 action,
                 name,
-                evr,
+                rpmevr,
                 arch,
                 repo: repo_name,
                 baseurl,
@@ -630,7 +630,7 @@ mod tests {
         let p = repo_file("dl", &[pkg("lib", "1.2", "3", &[], &[])]);
         let r = plan("/", false, "x86_64", &[repo(p)], &Request::Install(vec!["lib".into()])).unwrap();
         assert_eq!(r.len(), 1);
-        assert_eq!(r[0].evr, "1.2-3");
+        assert_eq!(r[0].rpmevr, "1.2-3");
         assert_eq!(r[0].location, "Packages/lib-1.2-3.x86_64.rpm");
         assert_eq!(r[0].url(), "https://example.invalid/repo/Packages/lib-1.2-3.x86_64.rpm");
         assert_eq!(r[0].checksum.as_ref().map(|c| c.0.as_str()), Some("sha256"));
@@ -641,7 +641,7 @@ mod tests {
     fn picks_the_newest_version() {
         let p = repo_file("newest", &[pkg("lib", "1.0", "1", &[], &[]), pkg("lib", "2.0", "1", &[], &[])]);
         let r = plan("/", false, "x86_64", &[repo(p)], &Request::Install(vec!["lib".into()])).unwrap();
-        assert_eq!(r[0].evr, "2.0-1");
+        assert_eq!(r[0].rpmevr, "2.0-1");
     }
 
     #[test]
@@ -655,7 +655,7 @@ mod tests {
     fn name_version_and_name_version_release_select_a_version() {
         let p = repo_file("versions", &[pkg("lib", "1.0", "1", &[], &[]), pkg("lib", "1.1", "1", &[], &[]), pkg("my-tool", "2.0", "3", &[], &[])]);
         let one = |spec: &str| {
-            plan("/", false, "x86_64", &[repo(p.clone())], &Request::Install(vec![spec.into()])).expect("plan failed").remove(0).evr
+            plan("/", false, "x86_64", &[repo(p.clone())], &Request::Install(vec![spec.into()])).expect("plan failed").remove(0).rpmevr
         };
         assert_eq!(one("lib"), "1.1-1");
         assert_eq!(one("lib-1.0"), "1.0-1");

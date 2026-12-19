@@ -117,7 +117,7 @@ fn print_plan(steps: &[Step]) {
         println!("{title} ({}):", group.len());
         for s in group {
             let size = if s.action == Action::Erase { String::new() } else { format!("  {}", util::human(s.download_size)) };
-            println!("  {:<40} {:<24} {:<10}{}", s.name, s.evr, s.repo, size);
+            println!("  {:<40} {:<24} {:<10}{}", s.name, s.rpmevr, s.repo, size);
         }
     }
     let dl: u64 = steps.iter().filter(|s| s.action != Action::Erase).map(|s| s.download_size).sum();
@@ -211,7 +211,7 @@ fn newest_only(all: Vec<rpmsolv::Pkg>) -> Vec<rpmsolv::Pkg> {
     for p in all {
         let key = (p.name.clone(), p.arch.clone(), p.installed);
         match best.get(&key) {
-            Some(cur) if util::evr_cmp(&cur.evr, &p.evr) != std::cmp::Ordering::Less => {}
+            Some(cur) if util::rpmevr_cmp(&cur.rpmevr, &p.rpmevr) != std::cmp::Ordering::Less => {}
             _ => {
                 best.insert(key, p);
             }
@@ -241,9 +241,9 @@ fn cmd_search(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Str
     }
     let mut shown = std::collections::HashSet::new();
     for p in all.iter().filter(|p| matches_ci(&p.name, &text) || matches_ci(&p.summary, &text)) {
-        if shown.insert((p.name.clone(), p.arch.clone(), p.evr.clone())) {
+        if shown.insert((p.name.clone(), p.arch.clone(), p.rpmevr.clone())) {
             let tag = if p.installed { " [installed]" } else { "" };
-            println!("{}.{}  {}{}\n    {}", p.name, p.arch, p.evr, tag, p.summary);
+            println!("{}.{}  {}{}\n    {}", p.name, p.arch, p.rpmevr, tag, p.summary);
         }
     }
     if shown.is_empty() {
@@ -265,7 +265,7 @@ fn cmd_info(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
         return Ok(());
     }
     for p in hits {
-        println!("Name:        {}\nVersion:     {}\nArch:        {}\nFrom:        {}{}", p.name, p.evr, p.arch, p.repo, if p.installed { " (installed)" } else { "" });
+        println!("Name:        {}\nVersion:     {}\nArch:        {}\nFrom:        {}{}", p.name, p.rpmevr, p.arch, p.repo, if p.installed { " (installed)" } else { "" });
         println!("Size:        {} installed, {} download\nLicense:     {}\nURL:         {}\nSummary:     {}\n\n{}\n", util::human(p.install_size), util::human(p.download_size), p.license, p.url, p.summary, p.description);
     }
     Ok(())
@@ -282,7 +282,7 @@ fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
                 println!("{}", json::array(&ups.iter().map(|s| json::step(s)).collect::<Vec<_>>()));
             } else {
                 for s in &ups {
-                    println!("{}-{}.{}  {}", s.name, s.evr, s.arch, s.repo);
+                    println!("{}-{}.{}  {}", s.name, s.rpmevr, s.arch, s.repo);
                 }
                 println!("{} upgrade(s) available.", ups.len());
             }
@@ -308,7 +308,7 @@ fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
             }
             let mut n = 0;
             for p in &all {
-                println!("{}-{}.{}  {}", p.name, p.evr, p.arch, p.repo);
+                println!("{}-{}.{}  {}", p.name, p.rpmevr, p.arch, p.repo);
                 n += 1;
             }
             println!("{n} package(s).");

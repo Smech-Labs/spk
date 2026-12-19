@@ -14,6 +14,9 @@ Done so far:
 - `spk update` installs the repository's AppStream catalog (repomd data types `appstream` and `appstream-icons`) into
   `/var/cache/swcatalog`, so software centers can list applications.
 - RPM-style version comparison; JSON listings show the newest version of each package.
+- **Naming (JSON change):** SmechOS writes RPM's Epoch:Version-Release as RPMEVR, because EVR means Evert in SmechOS. In `--json`
+  output the key `evr` is now `rpmevr`, in packages and in plan steps. The code follows (`rpmevr_cmp`, the `rpmevr` fields).
+  libsolv's own `solvable:evr` key is not ours and keeps its name. Front ends that read `evr` (the Discover backend) must read `rpmevr`.
 
 To do: the Plasma Discover backend is in `github.com/Smech-Labs/smechos-discover-spk` and passes its tests; the install
 test in a real session (Discover installs Firefox) is what is left.

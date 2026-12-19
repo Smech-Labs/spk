@@ -203,7 +203,7 @@ pub fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Compare two `[epoch:]version-release` strings the way rpm does.
-pub fn evr_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn rpmevr_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let split = |s: &str| -> (u64, String, String) {
         let (epoch, rest) = s.split_once(':').map_or((0, s), |(e, r)| (e.parse().unwrap_or(0), r));
         let (v, r) = rest.rsplit_once('-').map_or((rest.to_string(), String::new()), |(v, r)| (v.to_string(), r.to_string()));
@@ -233,10 +233,10 @@ mod vercmp_tests {
     }
 
     #[test]
-    fn evr_ordering_uses_epoch_then_version_then_release() {
-        assert_eq!(evr_cmp("1:1.0-1", "2.0-1"), Greater);
-        assert_eq!(evr_cmp("1.0-1.smech1", "1.0-1.fc46"), Greater);
-        assert_eq!(evr_cmp("1.0-2", "1.0-10"), Less);
-        assert_eq!(evr_cmp("2.0-1", "2.0-1"), Equal);
+    fn rpmevr_ordering_uses_epoch_then_version_then_release() {
+        assert_eq!(rpmevr_cmp("1:1.0-1", "2.0-1"), Greater);
+        assert_eq!(rpmevr_cmp("1.0-1.smech1", "1.0-1.fc46"), Greater);
+        assert_eq!(rpmevr_cmp("1.0-2", "1.0-10"), Less);
+        assert_eq!(rpmevr_cmp("2.0-1", "2.0-1"), Equal);
     }
 }

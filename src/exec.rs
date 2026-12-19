@@ -19,14 +19,14 @@ fn rpm_with_root(program: &str, root: &str) -> Command {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Installed {
     pub name: String,
-    pub evr: String,
+    pub rpmevr: String,
     pub arch: String,
     pub summary: String,
 }
 
 impl Installed {
     pub fn nevra(&self) -> String {
-        format!("{}-{}.{}", self.name, self.evr, self.arch)
+        format!("{}-{}.{}", self.name, self.rpmevr, self.arch)
     }
 }
 
@@ -41,8 +41,8 @@ pub fn parse_installed(text: &str) -> Vec<Installed> {
             }
             let epoch = f[1];
             let ver_rel = format!("{}-{}", f[2], f[3]);
-            let evr = if epoch == "0" || epoch.is_empty() || epoch == "(none)" { ver_rel } else { format!("{epoch}:{ver_rel}") };
-            Some(Installed { name: f[0].to_string(), evr, arch: f[4].split('\t').next().unwrap_or("").to_string(), summary: String::new() })
+            let rpmevr = if epoch == "0" || epoch.is_empty() || epoch == "(none)" { ver_rel } else { format!("{epoch}:{ver_rel}") };
+            Some(Installed { name: f[0].to_string(), rpmevr, arch: f[4].split('\t').next().unwrap_or("").to_string(), summary: String::new() })
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -64,8 +64,8 @@ pub fn import_key(root: &str, keyfile: &str) -> Result<(), String> {
 }
 
 fn nevra_for_erase(s: &Step) -> String {
-    let evr = s.evr.split_once(':').map_or(s.evr.as_str(), |(_, v)| v);
-    format!("{}-{}.{}", s.name, evr, s.arch)
+    let rpmevr = s.rpmevr.split_once(':').map_or(s.rpmevr.as_str(), |(_, v)| v);
+    format!("{}-{}.{}", s.name, rpmevr, s.arch)
 }
 
 /// Apply the transaction. `files[i]` is the downloaded package for `steps[i]` (None for erases).
@@ -130,12 +130,12 @@ mod tests {
         let v = parse_installed(text);
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].nevra(), "bash-5.3.0-2.fc46.x86_64");
-        assert_eq!(v[1].evr, "1:5.0.0-4.fc45");
+        assert_eq!(v[1].rpmevr, "1:5.0.0-4.fc45");
     }
 
     #[test]
     fn erase_names_drop_the_epoch() {
-        let s = Step { action: Action::Erase, name: "fonts-filesystem".into(), evr: "1:5.0.0-4".into(), arch: "noarch".into(), repo: String::new(), baseurl: String::new(), location: String::new(), checksum: None, download_size: 0, install_size: 0 };
+        let s = Step { action: Action::Erase, name: "fonts-filesystem".into(), rpmevr: "1:5.0.0-4".into(), arch: "noarch".into(), repo: String::new(), baseurl: String::new(), location: String::new(), checksum: None, download_size: 0, install_size: 0 };
         assert_eq!(nevra_for_erase(&s), "fonts-filesystem-5.0.0-4.noarch");
     }
 }

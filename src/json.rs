@@ -42,15 +42,15 @@ pub fn emit(line: &str) {
 
 pub fn pkg(p: &Pkg) -> String {
     format!(
-        "{{\"name\":{},\"arch\":{},\"evr\":{},\"repo\":{},\"installed\":{},\"summary\":{},\"description\":{},\"url\":{},\"license\":{},\"download_size\":{},\"install_size\":{}}}",
-        s(&p.name), s(&p.arch), s(&p.evr), s(&p.repo), p.installed, s(&p.summary), s(&p.description), s(&p.url), s(&p.license), p.download_size, p.install_size
+        "{{\"name\":{},\"arch\":{},\"rpmevr\":{},\"repo\":{},\"installed\":{},\"summary\":{},\"description\":{},\"url\":{},\"license\":{},\"download_size\":{},\"install_size\":{}}}",
+        s(&p.name), s(&p.arch), s(&p.rpmevr), s(&p.repo), p.installed, s(&p.summary), s(&p.description), s(&p.url), s(&p.license), p.download_size, p.install_size
     )
 }
 
 pub fn step(st: &Step) -> String {
     format!(
-        "{{\"action\":{},\"name\":{},\"evr\":{},\"arch\":{},\"repo\":{},\"download_size\":{},\"install_size\":{}}}",
-        s(st.action.word()), s(&st.name), s(&st.evr), s(&st.arch), s(&st.repo), st.download_size, st.install_size
+        "{{\"action\":{},\"name\":{},\"rpmevr\":{},\"arch\":{},\"repo\":{},\"download_size\":{},\"install_size\":{}}}",
+        s(st.action.word()), s(&st.name), s(&st.rpmevr), s(&st.arch), s(&st.repo), st.download_size, st.install_size
     )
 }
 
