@@ -12,6 +12,10 @@ use rpmsolv::{Action, Request, RepoSource, Step};
 use std::io::{BufRead, Write};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Cargo wants three-part versions; a fourth part is written as build metadata (2.7.0+1 is shown as 2.7.0.1).
+fn version() -> String {
+    VERSION.replace('+', ".")
+}
 
 /// Packages that spk refuses to remove: the system would not boot or could not repair itself.
 const PROTECTED: [&str; 8] = ["spk", "rpm", "glibc", "bash", "systemd", "coreutils", "filesystem", "smechos-release"];
@@ -39,7 +43,7 @@ fn parse_flags(args: &[String]) -> Flags {
 
 fn usage() {
     println!(
-        "spk {VERSION}: the SmechOS package manager (RPM)
+        "spk {}: the SmechOS package manager (RPM)
 
 Usage: spk <command> [options]
 
@@ -64,7 +68,9 @@ Options
   -n, --dry-run        show what would happen, change nothing
   -C, --cached         use the cached metadata without contacting the repositories
 
-Environment: SPK_ROOT (target root, default /), SPK_REPO_CONF, SPK_CACHE_DIR."
+Repositories are standard .repo files in /etc/yum.repos.d/ (override: SPK_REPO_DIR).
+Environment: SPK_ROOT (target root, default /), SPK_REPO_DIR, SPK_CACHE_DIR.",
+        version()
     );
 }
 
@@ -231,22 +237,13 @@ fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
         Some("list") | None => {
             println!("Channel: {}\n", cfg.channel);
             for r in &cfg.repos {
-                let state = if !r.enabled {
-                    "disabled"
-                } else if r.channel == cfg.channel {
-                    "active"
-                } else {
-                    "enabled, other channel"
-                };
-                println!("{:<26} {:<22} {}", r.name, state, r.baseurl);
+                println!("{:<26} {:<10} {}", r.name, if r.enabled { "active" } else { "disabled" }, r.baseurl);
             }
             Ok(())
         }
         Some(verb @ ("enable" | "disable")) => {
             let name = args.get(1).ok_or(format!("{verb} which repository?"))?;
-            let r = cfg.repos.iter_mut().find(|r| &r.name == name).ok_or(format!("no repository named '{name}'"))?;
-            r.enabled = verb == "enable";
-            config::save(cfg)?;
+            config::set_enabled(cfg, name, verb == "enable")?;
             println!("{name}: {verb}d");
             Ok(())
         }
@@ -261,8 +258,7 @@ fn cmd_channel(cfg: &mut config::Config, args: &[String]) -> Result<(), String> 
             Ok(())
         }
         Some(c) if config::CHANNELS.contains(&c.as_str()) => {
-            cfg.channel = c.clone();
-            config::save(cfg)?;
+            config::set_channel(cfg, c)?;
             println!("Channel set to {c}. Run 'spk upgrade' to move to its packages.");
             Ok(())
         }
@@ -288,7 +284,7 @@ fn main() {
                 Ok(())
             }
             "-V" | "--version" | "version" => {
-                println!("spk {VERSION}");
+                println!("spk {}", version());
                 Ok(())
             }
             "rpm-plan" => rpmsolv::cmd_plan(&args[args.iter().position(|a| a == "rpm-plan").unwrap() + 1..]),

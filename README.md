@@ -21,13 +21,21 @@ Options: `-y` (no questions), `-n` (show only), `-C` (use cached metadata).
 
 A system follows one channel:
 
-| Channel           | Repositories                          |
-| ----------------- | ------------------------------------- |
-| `rolling`         | `rolling`                             |
-| `rolling-testing` | `rolling-testing`                     |
+| Channel           | Repository        |
+| ----------------- | ----------------- |
+| `rolling`         | `rolling`         |
+| `rolling-testing` | `rolling-testing` |
 
-`spk channel` shows it, `spk channel rolling-testing` switches. `spk repo list`
-shows what is active. Configuration is `/etc/spk-repo-conf.yaml`.
+`spk channel` shows it, `spk channel rolling-testing` switches (it enables one repository and disables the
+other). `spk repo list` shows what is active.
+
+## Repository configuration
+
+Repositories are standard `.repo` files, the format dnf and yum read: every `*.repo` in `/etc/yum.repos.d/`
+(override the directory with `SPK_REPO_DIR`). Any repository works, ours or a vendor's. Supported keys: `name`,
+`baseurl`, `enabled`, `priority`, `gpgkey`, `gpgcheck` (default on), `repo_gpgcheck`; `$basearch` and
+`$releasever` are expanded. `metalink` and `mirrorlist` are not supported yet. SmechOS ships `smechos.repo`;
+without any `.repo` file spk uses the same two definitions built in.
 
 ## Trust
 

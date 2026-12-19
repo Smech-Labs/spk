@@ -54,7 +54,7 @@ fn attr_after(text: &str, tag: &str, attr: &str) -> Option<String> {
 }
 
 pub fn expand(url: &str) -> String {
-    url.replace("$basearch", &util::arch())
+    url.replace("$basearch", &util::arch()).replace("$releasever", &util::releasever())
 }
 
 /// Download `url` to `dest` (through a `.part` file). `curl` handles https, http and file URLs.
@@ -178,7 +178,7 @@ pub fn cached(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
         });
     }
     if out.is_empty() {
-        return Err(format!("no repository is enabled for the channel '{}'. See: spk repo list", cfg.channel));
+        return Err(format!("no repository is enabled. See: spk repo list"));
     }
     Ok(out)
 }
@@ -187,7 +187,7 @@ pub fn cached(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
 pub fn refresh(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
     let active = cfg.active();
     if active.is_empty() {
-        return Err(format!("no repository is enabled for the channel '{}'. See: spk repo list", cfg.channel));
+        return Err(format!("no repository is enabled. See: spk repo list"));
     }
     active.into_iter().map(|r| refresh_one(r, root)).collect()
 }

@@ -4,7 +4,7 @@
 //! gzip, zstd, xz, zchunk) and the installed RPM database, solves install, erase and upgrade requests,
 //! and reports the transaction together with what is needed to download each package.
 //!
-//! Hand-written FFI on purpose, like the rest of spk: no crate dependencies besides yaml-rust2. All
+//! Hand-written FFI on purpose, like the rest of spk: no crate dependencies. All
 //! version comparison, rich dependency handling, obsoletes and weak dependencies are libsolv's, in its RPM
 //! mode, so spk and `rpm` agree.
 

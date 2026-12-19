@@ -68,26 +68,36 @@ for d in rolling rolling-testing; do
   gpg --batch --yes --detach-sign --armor -o $R/$d/$(uname -m)/repodata/repomd.xml.asc $R/$d/$(uname -m)/repodata/repomd.xml
 done
 
-cat > $W/conf.yaml <<CONF
-channel: rolling
-repos:
-CONF
+mkdir -p $W/repos.d
+: > $W/repos.d/smechos.repo
 for d in rolling rolling-testing; do
-  ch=rolling; case $d in *testing*) ch=rolling-testing;; esac
-  cat >> $W/conf.yaml <<CONF
-  - name: $d
-    baseurl: "file://$R/$d/\$basearch"
-    channel: $ch
-    gpgkey: "$W/key.asc"
+  en=0; [ $d = rolling ] && en=1
+  cat >> $W/repos.d/smechos.repo <<CONF
+[$d]
+name=SmechOS $d
+baseurl=file://$R/$d/\$basearch
+enabled=$en
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file://$W/key.asc
+
 CONF
 done
+# a vendor-style repository in its own file, disabled
+cat > $W/repos.d/vendor.repo <<CONF
+[vendor]
+name=A vendor repository
+baseurl=https://vendor.invalid/rpm/\$basearch
+enabled=0
+gpgcheck=1
+CONF
 
-export SPK_REPO_CONF=$W/conf.yaml SPK_ROOT=$W/root SPK_CACHE_DIR=$W/cache
+export SPK_REPO_DIR=$W/repos.d SPK_ROOT=$W/root SPK_CACHE_DIR=$W/cache
 mkdir -p $SPK_ROOT; rpm --root $SPK_ROOT --initdb 2>/dev/null
 # rpm --root chroots, so spk runs as root here.
 cat > $W/spk-wrap <<WRAP
 #!/bin/bash
-exec sudo -n env SPK_DEBUG=\$SPK_DEBUG SPK_REPO_CONF="\$SPK_REPO_CONF" SPK_ROOT="\$SPK_ROOT" SPK_CACHE_DIR="\$SPK_CACHE_DIR" $SPK "\$@"
+exec sudo -n env SPK_DEBUG=\$SPK_DEBUG SPK_REPO_DIR="\$SPK_REPO_DIR" SPK_ROOT="\$SPK_ROOT" SPK_CACHE_DIR="\$SPK_CACHE_DIR" $SPK "\$@"
 WRAP
 chmod +x $W/spk-wrap; SPK=$W/spk-wrap
 S() { "$SPK" "$@"; }
@@ -95,6 +105,10 @@ S() { "$SPK" "$@"; }
 echo "== channels and repositories"
 check "channel is rolling by default" bash -c "[ \"\$($SPK channel)\" = rolling ]"
 check "repo list shows both repositories" bash -c "$SPK repo list | grep -q rolling-testing"
+check "repo list shows a repository from another .repo file" bash -c "$SPK repo list | grep -q vendor"
+check "enable edits that repo file" S repo enable vendor
+check "the file says enabled=1" grep -q "^enabled=1" $W/repos.d/vendor.repo
+check "disable it again" S repo disable vendor
 
 echo "== install"
 check "update fetches and verifies metadata" S update
@@ -115,8 +129,8 @@ refuse "an unsigned package is refused" S -y install unsigned-thing
 refuse "it was not installed" rpm --root $SPK_ROOT -q unsigned-thing
 # Tamper with a repository: metadata that no longer matches its signature must be refused.
 cp -r $R/rolling $W/tampered; sed -i 's/<revision>/<revision>9/' $W/tampered/$(uname -m)/repodata/repomd.xml
-sed "s#file://$R/rolling/#file://$W/tampered/#" $W/conf.yaml > $W/conf-tampered.yaml
-refuse "tampered repository metadata is refused" env SPK_REPO_CONF=$W/conf-tampered.yaml SPK_CACHE_DIR=$W/cache2 "$SPK" update
+mkdir -p $W/repos-tampered; sed "s#file://$R/rolling/#file://$W/tampered/#" $W/repos.d/smechos.repo > $W/repos-tampered/smechos.repo
+refuse "tampered repository metadata is refused" env SPK_REPO_DIR=$W/repos-tampered SPK_CACHE_DIR=$W/cache2 "$SPK" update
 
 echo "== channels: testing carries the newer library"
 check "switch to rolling-testing" S channel rolling-testing
