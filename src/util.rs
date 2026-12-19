@@ -178,13 +178,13 @@ pub fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
                 j += 1;
             }
         }
-        let (x, y) = (&a[si..i], &b[sj..j]);
+        let (mut x, mut y) = (&a[si..i], &b[sj..j]);
         if y.is_empty() {
             return if digits { Greater } else { Less };
         }
         if digits {
-            let x: &[u8] = &x[x.iter().position(|c| *c != b'0').unwrap_or(x.len())..];
-            let y: &[u8] = &y[y.iter().position(|c| *c != b'0').unwrap_or(y.len())..];
+            x = &x[x.iter().position(|c| *c != b'0').unwrap_or(x.len())..];
+            y = &y[y.iter().position(|c| *c != b'0').unwrap_or(y.len())..];
             if x.len() != y.len() {
                 return x.len().cmp(&y.len());
             }
