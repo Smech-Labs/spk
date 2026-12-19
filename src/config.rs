@@ -1,8 +1,7 @@
 //! Repository configuration (`/etc/spk-repo-conf.yaml`, override with `SPK_REPO_CONF`).
 //!
-//! A system follows one channel: `rolling` (the default) or `rolling-testing`. Each channel is published as
-//! two separate repositories, a free one and a `-nonfree` one, so four repositories exist by default. Only the
-//! repositories of the followed channel are active.
+//! A system follows one channel: `rolling` (the default) or `rolling-testing`. Each channel is one repository,
+//! so two repositories exist by default. Only the repositories of the followed channel are active.
 
 use crate::util;
 use yaml_rust2::{Yaml, YamlLoader};
@@ -20,7 +19,6 @@ pub struct Repo {
     /// Lower number wins when several repositories offer the same package (default 50).
     pub priority: i32,
     pub channel: String,
-    pub nonfree: bool,
     pub gpgkey: Option<String>,
     /// Check every package signature (rpm refuses unsigned or wrongly signed packages).
     pub gpgcheck: bool,
@@ -34,29 +32,26 @@ pub struct Config {
     pub repos: Vec<Repo>,
 }
 
-fn builtin(name: &str, channel: &str, nonfree: bool) -> Repo {
+fn builtin(name: &str, channel: &str) -> Repo {
     Repo {
         name: name.to_string(),
         baseurl: format!("{DEFAULT_BASE}/{name}/$basearch"),
         enabled: true,
         priority: 50,
         channel: channel.to_string(),
-        nonfree,
         gpgkey: Some(DEFAULT_KEY.to_string()),
         gpgcheck: true,
         repo_gpgcheck: true,
     }
 }
 
-/// The repositories every system starts with: both channels, each in a free and a nonfree repository.
+/// The repositories every system starts with: one per channel.
 pub fn default_config() -> Config {
     Config {
         channel: "rolling".to_string(),
         repos: vec![
-            builtin("rolling", "rolling", false),
-            builtin("rolling-nonfree", "rolling", true),
-            builtin("rolling-testing", "rolling-testing", false),
-            builtin("rolling-testing-nonfree", "rolling-testing", true),
+            builtin("rolling", "rolling"),
+            builtin("rolling-testing", "rolling-testing"),
         ],
     }
 }
@@ -100,7 +95,6 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 let baseurl = s(r, "baseurl").or_else(|| s(r, "url")).ok_or(format!("repository '{name}' has no baseurl"))?;
                 let default_channel = if name.contains("testing") { "rolling-testing" } else { "rolling" };
                 repos.push(Repo {
-                    nonfree: b(r, "nonfree", name.ends_with("nonfree")),
                     channel: s(r, "channel").unwrap_or_else(|| default_channel.to_string()),
                     enabled: b(r, "enabled", true),
                     priority: r["priority"].as_i64().unwrap_or(50) as i32,
@@ -120,7 +114,7 @@ pub fn to_yaml(cfg: &Config) -> String {
     let mut out = String::from("# spk repositories. The system follows one channel; only its repositories are active.\n");
     out += &format!("channel: {}\nrepos:\n", cfg.channel);
     for r in &cfg.repos {
-        out += &format!("  - name: {}\n    baseurl: \"{}\"\n    channel: {}\n    nonfree: {}\n    enabled: {}\n    priority: {}\n", r.name, r.baseurl, r.channel, r.nonfree, r.enabled, r.priority);
+        out += &format!("  - name: {}\n    baseurl: \"{}\"\n    channel: {}\n    enabled: {}\n    priority: {}\n", r.name, r.baseurl, r.channel, r.enabled, r.priority);
         if let Some(k) = &r.gpgkey {
             out += &format!("    gpgkey: \"{k}\"\n");
         }
@@ -151,12 +145,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_have_four_repositories_in_two_channels() {
+    fn defaults_have_two_repositories_one_per_channel() {
         let c = default_config();
         assert_eq!(c.channel, "rolling");
         let names: Vec<&str> = c.repos.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["rolling", "rolling-nonfree", "rolling-testing", "rolling-testing-nonfree"]);
-        assert_eq!(c.repos.iter().filter(|r| r.nonfree).count(), 2);
+        assert_eq!(names, ["rolling", "rolling-testing"]);
         assert!(c.repos.iter().all(|r| r.gpgcheck && r.repo_gpgcheck));
     }
 
@@ -164,10 +157,10 @@ mod tests {
     fn only_the_followed_channel_is_active() {
         let mut c = default_config();
         let a: Vec<&str> = c.active().iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(a, ["rolling", "rolling-nonfree"]);
+        assert_eq!(a, ["rolling"]);
         c.channel = "rolling-testing".to_string();
         let a: Vec<&str> = c.active().iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(a, ["rolling-testing", "rolling-testing-nonfree"]);
+        assert_eq!(a, ["rolling-testing"]);
     }
 
     #[test]
@@ -187,7 +180,7 @@ mod tests {
         let c = parse("repos:\n  - name: mine\n    baseurl: file:///srv/repo\n    gpgcheck: false\n    repo_gpgcheck: false\n    priority: 10\n").unwrap();
         assert_eq!(c.repos.len(), 1);
         let r = &c.repos[0];
-        assert_eq!((r.name.as_str(), r.priority, r.gpgcheck, r.repo_gpgcheck, r.channel.as_str(), r.nonfree), ("mine", 10, false, false, "rolling", false));
+        assert_eq!((r.name.as_str(), r.priority, r.gpgcheck, r.repo_gpgcheck, r.channel.as_str()), ("mine", 10, false, false, "rolling"));
     }
 
     #[test]

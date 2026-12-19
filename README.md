@@ -23,8 +23,8 @@ A system follows one channel:
 
 | Channel           | Repositories                          |
 | ----------------- | ------------------------------------- |
-| `rolling`         | `rolling`, `rolling-nonfree`          |
-| `rolling-testing` | `rolling-testing`, `rolling-testing-nonfree` |
+| `rolling`         | `rolling`                             |
+| `rolling-testing` | `rolling-testing`                     |
 
 `spk channel` shows it, `spk channel rolling-testing` switches. `spk repo list`
 shows what is active. Configuration is `/etc/spk-repo-conf.yaml`.

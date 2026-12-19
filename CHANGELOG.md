@@ -16,8 +16,7 @@ on the 2.6 line (security fixes only).
   repository key, every download against the checksum in the metadata, and
   every package signature by rpm itself. Unsigned packages are refused.
 - Channels: `rolling` (default) and `rolling-testing`, each a separate
-  repository, each with a `-nonfree` repository next to it. Four repositories
-  exist by default; only those of the followed channel are active.
+  repository. Two repositories exist by default (there are no nonfree repositories); only those of the followed channel are active.
   `spk channel [name]`, `spk repo list|enable|disable`.
 - Commands: install, remove, upgrade, search, info, list, update, clean.
   Options -y, -n/--dry-run, -C/--cached.

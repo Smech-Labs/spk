@@ -51,21 +51,17 @@ mkrpm app 1.0 "A test application" "libfoo >= 1.0" 'io.open("/usr/share/app/post
 cp $top/RPMS/noarch/app-1.0-*.rpm $W/app-1.0.rpm
 mkrpm libfoo 1.1 "A test library"
 cp $top/RPMS/noarch/libfoo-1.1-*.rpm $W/libfoo-1.1.rpm
-mkrpm codec-pack 1.0 "A nonfree codec pack"
-cp $top/RPMS/noarch/codec-pack-1.0-*.rpm $W/codec-pack-1.0.rpm
 mkrpm smechos-release 1.0 "Release files (protected)"
 cp $top/RPMS/noarch/smechos-release-1.0-*.rpm $W/smechos-release-1.0.rpm
 mkrpm unsigned-thing 1.0 "A package nobody signed"
 cp $top/RPMS/noarch/unsigned-thing-1.0-*.rpm $W/unsigned-thing-1.0.rpm
-sign $W/smechos-release-1.0.rpm $W/libfoo-1.0.rpm $W/libfoo-1.1.rpm $W/app-1.0.rpm $W/codec-pack-1.0.rpm
+sign $W/smechos-release-1.0.rpm $W/libfoo-1.0.rpm $W/libfoo-1.1.rpm $W/app-1.0.rpm
 
 R=$W/repo
-mkdir -p $R/rolling $R/rolling-nonfree $R/rolling-testing $R/rolling-testing-nonfree
+mkdir -p $R/rolling $R/rolling-testing
 cp $W/libfoo-1.0.rpm $W/app-1.0.rpm $W/unsigned-thing-1.0.rpm $W/smechos-release-1.0.rpm $R/rolling/
-cp $W/codec-pack-1.0.rpm $R/rolling-nonfree/
 cp $W/libfoo-1.1.rpm $W/app-1.0.rpm $R/rolling-testing/
-cp $W/codec-pack-1.0.rpm $R/rolling-testing-nonfree/
-for d in rolling rolling-nonfree rolling-testing rolling-testing-nonfree; do
+for d in rolling rolling-testing; do
   # spk expands $basearch, so each repository holds a directory per architecture.
   mkdir -p $R/$d/$(uname -m); mv $R/$d/*.rpm $R/$d/$(uname -m)/
   createrepo_c -q $R/$d/$(uname -m)
@@ -76,14 +72,12 @@ cat > $W/conf.yaml <<CONF
 channel: rolling
 repos:
 CONF
-for d in rolling rolling-nonfree rolling-testing rolling-testing-nonfree; do
+for d in rolling rolling-testing; do
   ch=rolling; case $d in *testing*) ch=rolling-testing;; esac
-  nf=false;   case $d in *nonfree) nf=true;; esac
   cat >> $W/conf.yaml <<CONF
   - name: $d
     baseurl: "file://$R/$d/\$basearch"
     channel: $ch
-    nonfree: $nf
     gpgkey: "$W/key.asc"
 CONF
 done
@@ -100,7 +94,7 @@ S() { "$SPK" "$@"; }
 
 echo "== channels and repositories"
 check "channel is rolling by default" bash -c "[ \"\$($SPK channel)\" = rolling ]"
-check "repo list shows four repositories" bash -c "[ \$($SPK repo list | grep -c nonfree) -eq 2 ]"
+check "repo list shows both repositories" bash -c "$SPK repo list | grep -q rolling-testing"
 
 echo "== install"
 check "update fetches and verifies metadata" S update
@@ -115,9 +109,6 @@ check "the scriptlet ran" test -f $SPK_ROOT/usr/share/app/post-ran
 S() { "$SPK" "$@"; }
 check "installing again is a no-op" bash -c "$SPK -y install app | grep -q 'Nothing to do'"
 check "list shows installed packages" bash -c "$SPK list | grep -q '^app-1.0'"
-
-echo "== nonfree repository is separate and active by default"
-check "a nonfree package installs" S -y install codec-pack
 
 echo "== trust"
 refuse "an unsigned package is refused" S -y install unsigned-thing
