@@ -5,10 +5,13 @@
 //! A new `repomd.xml` replaces the cached one only after everything it references has been verified.
 
 use crate::config::{Config, Repo};
+use crate::mirrors::{self, Mirrors};
 use crate::rpmsolv::RepoSource;
 use crate::util;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const MIRRORS_TRIED: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DataEntry {
@@ -51,10 +54,6 @@ fn attr_after(text: &str, tag: &str, attr: &str) -> Option<String> {
     let a = rest.find(attr)?;
     let v = &rest[a + attr.len()..];
     Some(v.split('"').next()?.to_string())
-}
-
-pub fn expand(url: &str) -> String {
-    url.replace("$basearch", &util::arch()).replace("$releasever", &util::releasever())
 }
 
 /// Download `url` to `dest` (through a `.part` file). `curl` handles https, http and file URLs.
@@ -178,16 +177,56 @@ fn install_catalog(repo: &Repo, entries: &[DataEntry], base: &str, dir: &Path, r
     }
 }
 
+/// The places a repository can be read from, best first: its `baseurl` entries, else what its metalink or
+/// mirrorlist names.
+fn candidates(repo: &Repo, dir: &Path) -> Result<Mirrors, String> {
+    if !repo.baseurl.is_empty() {
+        let bases = std::iter::once(&repo.baseurl).chain(&repo.more_baseurls).map(|u| u.trim_end_matches('/').to_string()).collect();
+        return Ok(Mirrors { bases, repomd_sums: Vec::new() });
+    }
+    let url = repo.metalink.as_deref().or(repo.mirrorlist.as_deref()).ok_or(format!("repository '{}' has no address", repo.name))?;
+    let file = dir.join("mirrors");
+    fetch(url, &file).map_err(|e| format!("repository '{}': no mirror list: {e}", repo.name))?;
+    let found = mirrors::parse(&std::fs::read_to_string(&file).map_err(|e| format!("cannot read the mirror list: {e}"))?);
+    if found.bases.is_empty() {
+        return Err(format!("repository '{}': the mirror list at {url} names no usable mirror", repo.name));
+    }
+    Ok(found)
+}
+
 /// Make sure the cached metadata of `repo` is current and verified; return the files for the solver.
+/// Mirrors are tried in order until one delivers metadata that passes every check.
 fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
-    let base = expand(&repo.baseurl);
-    let base = base.trim_end_matches('/').to_string();
     let dir = util::cache_dir(root).join(&repo.name).join("meta");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let found = candidates(repo, &dir)?;
+    let mut last = String::new();
+    for base in found.bases.iter().take(MIRRORS_TRIED) {
+        match refresh_from(repo, root, &dir, base, &found.repomd_sums) {
+            Ok(source) => {
+                std::fs::write(dir.join("base"), base).map_err(|e| e.to_string())?;
+                return Ok(source);
+            }
+            Err(e) => {
+                if found.bases.len() > 1 {
+                    eprintln!("spk: warning: {base}: {e}");
+                }
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+fn refresh_from(repo: &Repo, root: &str, dir: &Path, base: &str, repomd_sums: &[(String, String)]) -> Result<RepoSource, String> {
+    let (base, dir) = (base.to_string(), dir.to_path_buf());
     let new_md = dir.join("repomd.xml.new");
     let new_asc = dir.join("repomd.xml.asc.new");
     let unreachable = |e: String| format!("repository '{}' is unreachable: {e}", repo.name);
     fetch(&format!("{base}/repodata/repomd.xml"), &new_md).map_err(unreachable)?;
+    if !repomd_sums.is_empty() && !repomd_sums.iter().any(|(algo, sum)| util::hash_file(algo, &new_md).map_or(false, |h| h == *sum)) {
+        return Err(format!("repository '{}': repomd.xml does not match the metalink (stale or tampered mirror)", repo.name));
+    }
     if repo.repo_gpgcheck {
         let key = repo.gpgkey.as_deref().ok_or(format!("repository '{}' asks for signed metadata but has no gpgkey", repo.name))?;
         fetch(&format!("{base}/repodata/repomd.xml.asc"), &new_asc).map_err(|e| format!("repository '{}' has no metadata signature: {e}", repo.name))?;
@@ -259,7 +298,7 @@ pub fn cached(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
         let primary = find("primary").ok_or(format!("the cached metadata for '{}' is incomplete; run: spk update", repo.name))?;
         out.push(RepoSource {
             name: repo.name.clone(),
-            baseurl: expand(&repo.baseurl).trim_end_matches('/').to_string(),
+            baseurl: std::fs::read_to_string(dir.join("base")).unwrap_or_else(|_| repo.baseurl.trim_end_matches('/').to_string()),
             primary: primary.to_string_lossy().into_owned(),
             filelists: find("filelists").map(|p| p.to_string_lossy().into_owned()),
             priority: 100 - repo.priority,
@@ -317,11 +356,6 @@ mod tests {
     fn open_checksum_is_not_mistaken_for_the_checksum() {
         let e = parse_repomd(REPOMD);
         assert_ne!(e[0].checksum, "9999");
-    }
-
-    #[test]
-    fn arch_is_substituted() {
-        assert_eq!(expand("https://x.invalid/r/$basearch"), format!("https://x.invalid/r/{}", util::arch()));
     }
 
     #[test]

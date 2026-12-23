@@ -34,10 +34,10 @@ ${req:+Requires: $req}
 %description
 Test package $name.
 %install
-mkdir -p %{buildroot}/usr/share/$name
-echo "$name $ver" > %{buildroot}/usr/share/$name/version
+mkdir -p %{buildroot}/usr/share/$name${VERDIR:+/$ver}
+echo "$name $ver" > %{buildroot}/usr/share/$name${VERDIR:+/$ver}/version
 %files
-/usr/share/$name/version
+/usr/share/$name${VERDIR:+/$ver}/version
 ${post:+%post -p <lua>}
 ${post:+$post}
 SPEC
@@ -120,7 +120,7 @@ mkdir -p $SPK_ROOT; rpm --root $SPK_ROOT --initdb 2>/dev/null
 # rpm --root chroots, so spk runs as root here.
 cat > $W/spk-wrap <<WRAP
 #!/bin/bash
-exec sudo -n env SPK_DEBUG=\$SPK_DEBUG SPK_REPO_DIR="\$SPK_REPO_DIR" SPK_ROOT="\$SPK_ROOT" SPK_CACHE_DIR="\$SPK_CACHE_DIR" $SPK "\$@"
+exec sudo -n env SPK_DEBUG=\$SPK_DEBUG SPK_REPO_DIR="\$SPK_REPO_DIR" SPK_ROOT="\$SPK_ROOT" SPK_CACHE_DIR="\$SPK_CACHE_DIR" SPK_RUNNING_KERNEL="\$SPK_RUNNING_KERNEL" $SPK "\$@"
 WRAP
 chmod +x $W/spk-wrap; SPK=$W/spk-wrap
 S() { "$SPK" "$@"; }
@@ -234,6 +234,55 @@ echo "== protected packages come from the system, not from a built-in distributi
 mkdir -p $W/root2/etc/dnf/protected.d; printf "# kept\nnewrel\n" > $W/root2/etc/dnf/protected.d/test.conf
 refuse "a package listed in protected.d cannot be removed" S2 -y remove newrel
 check "it is still installed" rpm --root $W/root2 -q newrel
+
+echo "== releasever, metalink, mirrorlist"
+R3=$W/repo3; mkdir -p $R3/7/os $W/repos3.d $W/root3; rpm --root $W/root3 --initdb 2>/dev/null
+mkrpm mir 1.0 "a package behind mirrors"; cp $top/RPMS/noarch/mir-1.0-*.rpm $R3/7/os/; createrepo_c -q $R3/7/os
+EXTRA="Provides: system-release, system-release(releasever) = 7" mkrpm distro-release 9.4 "a release package with its own releasever"
+sudo -n rpm --root $W/root3 -i --nodeps --nosignature $top/RPMS/noarch/distro-release-9.4-*.rpm
+S3() { SPK_ROOT=$W/root3 SPK_REPO_DIR=$W/repos3.d SPK_CACHE_DIR=$W/cache4 "$SPK" "$@"; }
+conf() { printf "[m]\n%b\ngpgcheck=0\n" "$1" > $W/repos3.d/m.repo; sudo -n rm -rf $W/cache4; }
+conf "baseurl=file://$R3/\$releasever/os"
+check "\$releasever comes from system-release(releasever), not the package version" S3 -n install mir
+conf "baseurl=file://$R3/\$releasever_missing file://$R3/7/os"
+check "a second baseurl is tried when the first fails" S3 -n install mir
+conf "baseurl=file://$R3/\$releasever/os"
+refuse "--releasever overrides it" S3 --releasever=8 -n install mir
+printf "# mirrors\nfile://$W/nowhere\nfile://$R3/7/os\n" > $W/mirrorlist
+conf "mirrorlist=file://$W/mirrorlist"
+check "a mirrorlist is followed, past a dead mirror" S3 -y install mir
+check "the package was installed from the mirror" rpm --root $W/root3 -q mir
+check "the chosen mirror is remembered for --cached" S3 -C search mirrors
+SUM=$(sha256sum $R3/7/os/repodata/repomd.xml | cut -d' ' -f1)
+metalink() { printf '<metalink><file name="repomd.xml"><verification><hash type="sha256">%s</hash></verification><resources><url protocol="file" preference="100">file://%s/repodata/repomd.xml</url></resources></file></metalink>' "$1" "$R3/7/os" > $W/metalink; }
+metalink $SUM; conf "metalink=file://$W/metalink"
+check "a metalink is followed" S3 update
+metalink 0000000000000000000000000000000000000000000000000000000000000000; conf "metalink=file://$W/metalink"
+refuse "a repomd.xml that does not match the metalink is refused" S3 update
+
+echo "== install-only packages (kernels)"
+R4=$W/repo4; mkdir -p $R4 $W/repos4.d $W/root4; rpm --root $W/root4 --initdb 2>/dev/null
+kernel() { VERDIR=1 EXTRA="Provides: installonlypkg(kernel)" mkrpm kernel-core $1 "a kernel"; cp $top/RPMS/noarch/kernel-core-$1-*.rpm $R4/; createrepo_c -q $R4; }
+printf "[k]\nbaseurl=file://$R4\ngpgcheck=0\n" > $W/repos4.d/k.repo
+S4() { SPK_RUNNING_KERNEL=${RUNNING:-} SPK_ROOT=$W/root4 SPK_REPO_DIR=$W/repos4.d SPK_CACHE_DIR=$W/cache5 "$SPK" "$@"; }
+count() { rpm --root $W/root4 -q kernel-core | grep -c '^kernel-core-'; }
+kernel 1.0; check "a kernel installs" S4 -y install kernel-core
+kernel 2.0; check "upgrade adds the new kernel" S4 -y upgrade
+check "and keeps the old one" bash -c "[ $(count) = 2 ]"
+kernel 3.0; S4 -y upgrade >/dev/null 2>&1
+kernel 4.0; S4 -y upgrade >/dev/null 2>&1
+check "three are kept (installonly_limit)" bash -c "[ $(count) = 3 ]"
+refuse "the oldest one is the one removed" rpm --root $W/root4 -q kernel-core-1.0
+kernel 5.0
+RUNNING=2.0-1.smech1.noarch S4 -y upgrade >/dev/null 2>&1
+check "the running kernel is not trimmed away" rpm --root $W/root4 -q kernel-core-2.0
+check "the next oldest went instead" bash -c "! rpm --root $W/root4 -q kernel-core-3.0 && rpm --root $W/root4 -q kernel-core-5.0"
+RUNNING=3.0-9.other.noarch
+check "another release is not taken for the running kernel" S4 -n remove kernel-core
+RUNNING=4.0-1.smech1.noarch
+refuse "removing the running kernel is refused" S4 -y remove kernel-core
+check "and it is still installed" rpm --root $W/root4 -q kernel-core-4.0
+unset RUNNING
 
 echo "== json interface (for Discover and other front ends)"
 J() { python3 -c "$1"; }

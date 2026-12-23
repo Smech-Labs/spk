@@ -23,6 +23,10 @@ Done so far:
 - `evert` marker: a repository can publish repomd data type `evert` listing withdrawn builds. spk hides them, replaces
   installed ones with the best remaining build, and runs `upgrade` as a distro-sync while the marker is present.
 - With `--only-repo`, spk warns when another enabled repository still offers a higher-epoch build.
+- Install-only packages (kernels): new versions are added, not swapped in; `installonly_limit` (default 3) is kept
+  and the running kernel is never removed.
+- `metalink` and `mirrorlist` repositories, and several `baseurl` entries, with fallback between mirrors.
+- `$releasever` as DNF finds it (`--releasever`, `/etc/dnf/vars`, `system-release(releasever)`), also in `gpgkey`.
 - No distribution-specific names in spk: protected packages come from a small built-in list, the `system-release`
   provider and `protected.d` files (spk's and DNF's).
 

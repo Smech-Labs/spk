@@ -25,7 +25,14 @@ built-in repositories and no channels: what the files describe is what spk uses.
 `spk repo enable|disable <id>` edits `enabled=` in the file that defines one, and `--enablerepo=<id>` and
 `--disablerepo=<id>` (`*` for all) change it for a single run. Supported keys: `name`,
 `baseurl`, `enabled`, `priority`, `gpgkey`, `gpgcheck` (default on), `repo_gpgcheck`; `$basearch` and
-`$releasever` are expanded. `metalink` and `mirrorlist` are not supported yet.
+`$releasever` are expanded. Variables are found as DNF finds them (`--releasever`, `/etc/dnf/vars`, the
+`system-release(releasever)` provide). `metalink` and `mirrorlist` are followed when there is no `baseurl`; package
+downloads stay on the mirror that delivered the metadata.
+
+## Kernels
+
+Install-only packages are installed next to the versions already there. As with DNF, `installonlypkgs` and
+`installonly_limit` (default 3) are read from `/etc/dnf/dnf.conf`, and the running kernel is never removed.
 
 ## Protected packages
 

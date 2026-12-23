@@ -75,19 +75,36 @@ pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bo
         import_key(root, k)?;
     }
     let installs: Vec<(&Step, &PathBuf)> = steps.iter().zip(files).filter_map(|(s, f)| f.as_ref().filter(|_| s.action != Action::Erase).map(|f| (s, f))).collect();
-    if !installs.is_empty() {
+    // Two rpm runs: `-U` replaces older versions, `-i` adds install-only packages next to them.
+    let (keep, replace): (Vec<_>, Vec<_>) = installs.iter().copied().partition(|(s, _)| s.installonly);
+    let command = |mode: &str, set: &[(&Step, &PathBuf)]| {
         let mut c = rpm_with_root("rpm", root);
-        c.arg("-U").arg("-v");
+        c.arg(mode).arg("-v");
         c.arg("--define").arg(format!("_pkgverify_level {}", if gpgcheck { "all" } else { "digest" }));
-        if installs.iter().any(|(s, _)| s.action == Action::Downgrade) {
+        // an older kernel may be added next to a newer one
+        if mode == "-i" || set.iter().any(|(s, _)| s.action == Action::Downgrade) {
             c.arg("--oldpackage");
         }
-        if installs.iter().any(|(s, _)| s.action == Action::Reinstall) {
+        if set.iter().any(|(s, _)| s.action == Action::Reinstall) {
             c.arg("--replacepkgs");
         }
-        for (_, f) in &installs {
+        for (_, f) in set {
             c.arg(f);
         }
+        c
+    };
+    let mut runs = vec![("-U", replace), ("-i", keep)];
+    runs.retain(|(_, set)| !set.is_empty());
+    // If the replacements need one of the new install-only packages, those go first.
+    if runs.len() == 2 {
+        let mut test = command("-U", &runs[0].1);
+        test.arg("--test");
+        if !test.output().map_or(false, |o| o.status.success()) {
+            runs.reverse();
+        }
+    }
+    for (mode, set) in &runs {
+        let mut c = command(mode, set);
         if crate::json::on() {
             // rpm's own output must not mix with the JSON events on stdout
             if let Ok(fd) = std::io::stderr().as_fd().try_clone_to_owned() {
@@ -135,7 +152,7 @@ mod tests {
 
     #[test]
     fn erase_names_drop_the_epoch() {
-        let s = Step { action: Action::Erase, name: "fonts-filesystem".into(), rpmevr: "1:5.0.0-4".into(), arch: "noarch".into(), repo: String::new(), baseurl: String::new(), location: String::new(), checksum: None, download_size: 0, install_size: 0 };
+        let s = Step { action: Action::Erase, name: "fonts-filesystem".into(), rpmevr: "1:5.0.0-4".into(), arch: "noarch".into(), repo: String::new(), baseurl: String::new(), location: String::new(), checksum: None, download_size: 0, install_size: 0, installonly: false };
         assert_eq!(nevra_for_erase(&s), "fonts-filesystem-5.0.0-4.noarch");
     }
 }

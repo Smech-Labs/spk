@@ -8,7 +8,7 @@
 //!
 //! Supported keys: `name`, `baseurl` (the first URL), `enabled`, `priority` (lower wins, default 99), `gpgkey`
 //! (first entry; `file://` is accepted), `gpgcheck` (default on), `repo_gpgcheck` (default off, as in dnf).
-//! `metalink` and `mirrorlist` are not supported: a repository that has only those is refused with a message.
+//! `metalink` and `mirrorlist` are followed when there is no `baseurl`.
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,10 @@ pub struct Repo {
     /// Lower number wins when several repositories offer the same package (default 99, as in dnf).
     pub priority: i32,
     pub gpgkey: Option<String>,
+    pub metalink: Option<String>,
+    pub mirrorlist: Option<String>,
+    /// Further `baseurl` entries, tried when the first one fails.
+    pub more_baseurls: Vec<String>,
     /// Check every package signature (rpm refuses unsigned or wrongly signed packages).
     pub gpgcheck: bool,
     /// Check the signature of the repository metadata (`repomd.xml.asc`).
@@ -72,17 +76,18 @@ pub fn parse_file(text: &str, file: &Path) -> Result<Vec<Repo>, String> {
         let get = |k: &str| kv.iter().rev().find(|(a, _)| a == k).map(|(_, v)| v.clone());
         let enabled = get("enabled").map_or(true, |v| truthy(&v));
         let first = |v: String| v.split(|c: char| c.is_whitespace() || c == ',').find(|x| !x.is_empty()).map(|x| x.to_string());
-        let baseurl = match get("baseurl").and_then(first) {
-            Some(b) => b,
-            None if !enabled => String::new(),
-            None if get("metalink").is_some() || get("mirrorlist").is_some() => {
-                return Err(format!("repository '{id}' ({}) uses metalink or mirrorlist, which spk does not support yet; give it a baseurl", file.display()))
-            }
-            None => return Err(format!("repository '{id}' ({}) has no baseurl", file.display())),
-        };
+        let mut bases: Vec<String> = get("baseurl").unwrap_or_default().split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).map(str::to_string).collect();
+        let baseurl = if bases.is_empty() { String::new() } else { bases.remove(0) };
+        let (metalink, mirrorlist) = (get("metalink").and_then(first), get("mirrorlist").and_then(first));
+        if enabled && baseurl.is_empty() && metalink.is_none() && mirrorlist.is_none() {
+            return Err(format!("repository '{id}' ({}) has no baseurl, metalink or mirrorlist", file.display()));
+        }
         out.push(Repo {
             name: id,
             baseurl,
+            metalink,
+            mirrorlist,
+            more_baseurls: bases,
             enabled,
             priority: get("priority").and_then(|v| v.trim().parse().ok()).unwrap_or(99),
             gpgkey: get("gpgkey").and_then(first).map(|k| k.strip_prefix("file://").map(|p| p.to_string()).unwrap_or(k)),
@@ -110,11 +115,28 @@ pub fn load_from(dir: &Path) -> Result<Config, String> {
     Ok(Config { repos })
 }
 
-pub fn load() -> Result<Config, String> {
-    load_from(&repo_dir())
+/// The repositories, with the variables of the target root filled in.
+pub fn load(root: &str) -> Result<Config, String> {
+    let mut cfg = load_from(&repo_dir())?;
+    cfg.expand(root);
+    Ok(cfg)
 }
 
 impl Config {
+    fn expand(&mut self, root: &str) {
+        let needed = self.repos.iter().any(|r| [Some(&r.baseurl), r.metalink.as_ref(), r.mirrorlist.as_ref(), r.gpgkey.as_ref()].into_iter().flatten().chain(&r.more_baseurls).any(|u| u.contains('$')));
+        if !needed {
+            return;
+        }
+        let vars = crate::vars::load(root);
+        for r in &mut self.repos {
+            let fill = |s: &mut String| *s = crate::vars::expand(s, &vars);
+            fill(&mut r.baseurl);
+            r.more_baseurls.iter_mut().for_each(fill);
+            [&mut r.metalink, &mut r.mirrorlist, &mut r.gpgkey].into_iter().flatten().for_each(fill);
+        }
+    }
+
     /// Enable or disable repositories for this run only. `*` matches every repository; names may be
     /// comma-separated. Disabling is applied first, then enabling (so `--disablerepo=* --enablerepo=x` works).
     pub fn override_enabled(&mut self, disable: &[String], enable: &[String]) -> Result<(), String> {
@@ -225,9 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn metalink_only_is_refused_unless_disabled() {
-        assert!(parse_file("[a]\nmetalink=https://x/m\n", Path::new("a.repo")).unwrap_err().contains("metalink"));
-        assert!(parse_file("[a]\nmetalink=https://x/m\nenabled=0\n", Path::new("a.repo")).is_ok());
+    fn metalink_or_mirrorlist_is_enough() {
+        let r = parse_file("[a]\nmetalink=https://x/m\n[b]\nmirrorlist=https://x/l\n", Path::new("a.repo")).unwrap();
+        assert_eq!(r[0].metalink.as_deref(), Some("https://x/m"));
+        assert_eq!(r[1].mirrorlist.as_deref(), Some("https://x/l"));
+        assert!(parse_file("[a]\nname=x\n", Path::new("a.repo")).is_err());
     }
 
     #[test]

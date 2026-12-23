@@ -7,6 +7,9 @@ mod fetch;
 mod json;
 mod repo;
 mod evert;
+mod installonly;
+mod mirrors;
+mod vars;
 mod rpmsolv;
 mod util;
 
@@ -67,6 +70,7 @@ fn parse_flags(args: &[String]) -> Flags {
             "-C" | "--cached" | "--cacheonly" => f.cached = true,
             "--json" => f.json = true,
             "--allowerasing" => f.allow_erasing = true,
+            _ if a.starts_with("--releasever=") => vars::set_releasever(&a[13..]),
             _ if a.starts_with("--only-repo=") => f.only_repo = Some(a[12..].to_string()),
             _ if a.starts_with("--enablerepo=") => f.enable.push(a[13..].to_string()),
             _ if a.starts_with("--disablerepo=") => f.disable.push(a[14..].to_string()),
@@ -211,7 +215,7 @@ fn apply_evert(repos: &[RepoSource], request: Request) -> Result<Request, String
 /// higher epoch than the one chosen (it would win in a normal solve, and would undo the revert).
 fn warn_higher_epoch(flags: &Flags, root: &str, steps: &[Step]) {
     let Some(only) = &flags.only_repo else { return };
-    let Ok(mut cfg) = config::load() else { return };
+    let Ok(mut cfg) = config::load(&util::root()) else { return };
     if cfg.override_enabled(&flags.disable, &flags.enable).is_err() || cfg.override_enabled(&[only.clone()], &[]).is_err() {
         return;
     }
@@ -246,6 +250,9 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
     warn_higher_epoch(flags, root, &steps);
     let protected = protected_names(root);
     for s in steps.iter().filter(|s| s.action == Action::Erase) {
+        if s.installonly && installonly::is_running(root, &s.name, &s.rpmevr, &s.arch) {
+            return Err(format!("this would remove the running kernel ({}); refusing", s.nevra()));
+        }
         if protected.contains(&s.name) {
             return Err(format!("this would remove '{}', which spk protects; refusing", s.name));
         }
@@ -405,16 +412,21 @@ fn cmd_list(cfg: &config::Config, root: &str, flags: &Flags) -> Result<(), Strin
     Ok(())
 }
 
+/// What a repository is read from, for listings.
+fn address(r: &config::Repo) -> &str {
+    [Some(r.baseurl.as_str()).filter(|b| !b.is_empty()), r.metalink.as_deref(), r.mirrorlist.as_deref()].into_iter().flatten().next().unwrap_or("")
+}
+
 fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
     match args.first().map(|s| s.as_str()) {
         Some("list") | None if json::on() => {
-            let items: Vec<String> = cfg.repos.iter().map(|r| format!("{{\"id\":{},\"enabled\":{},\"baseurl\":{},\"priority\":{},\"gpgcheck\":{},\"repo_gpgcheck\":{}}}", json::s(&r.name), r.enabled, json::s(&r.baseurl), r.priority, r.gpgcheck, r.repo_gpgcheck)).collect();
+            let items: Vec<String> = cfg.repos.iter().map(|r| format!("{{\"id\":{},\"enabled\":{},\"baseurl\":{},\"priority\":{},\"gpgcheck\":{},\"repo_gpgcheck\":{}}}", json::s(&r.name), r.enabled, json::s(address(r)), r.priority, r.gpgcheck, r.repo_gpgcheck)).collect();
             println!("{}", json::array(&items));
             Ok(())
         }
         Some("list") | None => {
             for r in &cfg.repos {
-                println!("{:<26} {:<10} {}", r.name, if r.enabled { "active" } else { "disabled" }, r.baseurl);
+                println!("{:<26} {:<10} {}", r.name, if r.enabled { "active" } else { "disabled" }, address(r));
             }
             Ok(())
         }
@@ -430,7 +442,7 @@ fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
 
 /// Read the repository files and apply --enablerepo/--disablerepo for this run.
 fn load(flags: &Flags) -> Result<config::Config, String> {
-    let mut cfg = config::load()?;
+    let mut cfg = config::load(&util::root())?;
     match &flags.only_repo {
         Some(id) => cfg.override_enabled(&["*".to_string()], &[id.clone()])?,
         None => cfg.override_enabled(&flags.disable, &flags.enable)?,

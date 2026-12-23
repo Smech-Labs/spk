@@ -40,16 +40,6 @@ pub fn cache_dir(root: &str) -> PathBuf {
     }
 }
 
-/// The value of $releasever in repository URLs: VERSION_ID of the running system, or "rolling".
-pub fn releasever() -> String {
-    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    text.lines()
-        .find_map(|l| l.strip_prefix("VERSION_ID="))
-        .map(|v| v.trim().trim_matches('"').to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "rolling".to_string())
-}
-
 /// Run a program to completion and return its standard output; the error carries its standard error.
 pub fn run(cmd: &mut Command, what: &str) -> Result<String, String> {
     let out = cmd.output().map_err(|e| format!("{what}: cannot run: {e}"))?;

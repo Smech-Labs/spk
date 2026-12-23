@@ -63,6 +63,7 @@ const SOLVER_SOLVABLE_PROVIDES: Id = 0x03;
 const SOLVER_SOLVABLE_ALL: Id = 0x06;
 const SOLVER_SOLVABLE: Id = 0x01;
 const SOLVER_BLACKLIST: Id = 0x0e00;
+const SOLVER_MULTIVERSION: Id = 0x0500;
 const SOLVER_INSTALL: Id = 0x0100;
 const SOLVER_ERASE: Id = 0x0200;
 const SOLVER_UPDATE: Id = 0x0300;
@@ -118,6 +119,8 @@ extern "C" {
     fn queue_free(q: *mut Queue);
     fn queue_insert2(q: *mut Queue, pos: c_int, id1: Id, id2: Id);
     fn solv_chksum_type2str(t: Id) -> *const c_char;
+    fn pool_lookup_idarray(pool: *mut Pool, entry: Id, keyname: Id, q: *mut Queue) -> c_int;
+    fn pool_dep2str(pool: *mut Pool, id: Id) -> *const c_char;
 }
 
 #[link(name = "solvext")]
@@ -198,6 +201,8 @@ pub struct Step {
     pub checksum: Option<(String, String)>,
     pub download_size: u64,
     pub install_size: u64,
+    /// Installed next to other versions rather than replacing them (kernels).
+    pub installonly: bool,
 }
 
 impl Step {
@@ -224,6 +229,23 @@ unsafe fn lookup(pool: *mut Pool, id: Id, key: &str) -> Option<String> {
     } else {
         Some(CStr::from_ptr(p).to_string_lossy().into_owned())
     }
+}
+
+/// Whether the package's name or one of its provides is on the install-only list.
+unsafe fn is_installonly(pool: *mut Pool, id: Id, names: &[String]) -> bool {
+    if lookup(pool, id, "solvable:name").map_or(false, |n| names.contains(&n)) {
+        return true;
+    }
+    let key = pool_str2id(pool, c"solvable:provides".as_ptr(), 0);
+    let mut q = Queue { elements: std::ptr::null_mut(), count: 0, alloc: std::ptr::null_mut(), left: 0 };
+    queue_init(&mut q);
+    pool_lookup_idarray(pool, id, key, &mut q);
+    let found = (0..q.count.max(0) as usize).any(|i| {
+        let dep = pool_dep2str(pool, *q.elements.add(i));
+        !dep.is_null() && CStr::from_ptr(dep).to_str().map_or(false, |d| names.iter().any(|n| n == d.split(' ').next().unwrap_or(d)))
+    });
+    queue_free(&mut q);
+    found
 }
 
 unsafe fn load_file(pool: *mut Pool, repo: *mut Repo, path: &str, language: *const c_char, flags: c_int) -> Result<(), String> {
@@ -371,6 +393,36 @@ unsafe fn resolve_spec(pool: *mut Pool, available: &std::collections::HashSet<St
     Ok((testcase_str2dep(pool, cstr(token)?.as_ptr()), false))
 }
 
+/// Keep at most `installonly_limit` versions of each install-only package that gets a new one: remove the oldest,
+/// never the running kernel.
+unsafe fn trim_installonly(pool: *mut Pool, start: c_int, end: c_int, root: &str, policy: &crate::installonly::Policy, out: &mut Vec<Step>) {
+    let mut names: Vec<String> = out.iter().filter(|s| s.installonly && s.action != Action::Erase).map(|s| s.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let adding = out.iter().filter(|s| s.name == name && s.action == Action::Install).count();
+        let removing: Vec<String> = out.iter().filter(|s| s.name == name && s.action == Action::Erase).map(|s| s.nevra()).collect();
+        let mut kept: Vec<(String, String)> = solvables(pool, &[(start, end)])
+            .into_iter()
+            .filter(|(n, _, _)| *n == name)
+            .map(|(_, v, id)| (v, lookup(pool, id, "solvable:arch").unwrap_or_default()))
+            .filter(|(v, a)| !removing.contains(&format!("{name}-{v}.{a}")))
+            .collect();
+        kept.sort_by(|a, b| crate::util::rpmevr_cmp(&a.0, &b.0));
+        let mut excess = (kept.len() + adding).saturating_sub(policy.limit);
+        for (rpmevr, arch) in kept {
+            if excess == 0 {
+                break;
+            }
+            if crate::installonly::is_running(root, &name, &rpmevr, &arch) {
+                continue;
+            }
+            out.push(Step { action: Action::Erase, name: name.clone(), rpmevr, arch, repo: String::new(), baseurl: String::new(), location: String::new(), checksum: None, download_size: 0, install_size: 0, installonly: true });
+            excess -= 1;
+        }
+    }
+}
+
 /// Solve `request` against `repos` and the RPM database under `root` (when `read_installed`), for `arch`.
 pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], request: &Request) -> Result<Vec<Step>, String> {
     unsafe {
@@ -381,6 +433,11 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
 
         let mut job = Queue { elements: std::ptr::null_mut(), count: 0, alloc: std::ptr::null_mut(), left: 0 };
         queue_init(&mut job);
+        let policy = crate::installonly::policy(root);
+        for n in &policy.names {
+            let id = pool_str2id(pool, cstr(n)?.as_ptr(), 1);
+            queue_insert2(&mut job, job.count, SOLVER_MULTIVERSION | SOLVER_SOLVABLE_PROVIDES, id);
+        }
         match request {
             Request::Install(names) => {
                 for n in names {
@@ -548,7 +605,11 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
                 checksum,
                 download_size: pool_lookup_num(pool, id, key("solvable:downloadsize"), 0),
                 install_size: pool_lookup_num(pool, id, key("solvable:installsize"), 0),
+                installonly: is_installonly(pool, id, &policy.names),
             });
+        }
+        if let (Some((s, e)), true) = (inst, policy.limit > 0) {
+            trim_installonly(pool, s, e, root, &policy, &mut out);
         }
         transaction_free(trans);
         queue_free(&mut job);
