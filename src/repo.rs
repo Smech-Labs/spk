@@ -233,6 +233,11 @@ fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
         }
     }
     install_catalog(repo, &entries, &base, &dir, root);
+    // The evert marker is verified like the rest of the metadata; a marker that cannot be verified is an error.
+    let evert = match entries.iter().find(|e| e.kind == "evert") {
+        Some(e) => Some(fetch_verified(&base, &dir, e).map_err(|m| format!("repository '{}': evert marker: {m}", repo.name))?.to_string_lossy().into_owned()),
+        None => None,
+    };
     Ok(RepoSource {
         name: repo.name.clone(),
         baseurl: base,
@@ -240,6 +245,7 @@ fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
         filelists: paths.get("filelists").map(|p| p.to_string_lossy().into_owned()),
         // The solver prefers the higher number; the configuration prefers the lower one.
         priority: 100 - repo.priority,
+        evert,
     })
 }
 
@@ -257,6 +263,7 @@ pub fn cached(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
             primary: primary.to_string_lossy().into_owned(),
             filelists: find("filelists").map(|p| p.to_string_lossy().into_owned()),
             priority: 100 - repo.priority,
+            evert: find("evert").map(|p| p.to_string_lossy().into_owned()),
         });
     }
     if out.is_empty() {

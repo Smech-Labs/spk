@@ -98,6 +98,13 @@ pub fn file_name(path_or_url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn epoch_defaults_to_zero() {
+        assert_eq!(super::epoch("1.0-1"), 0);
+        assert_eq!(super::epoch("2:1.0-1"), 2);
+        assert_eq!(super::epoch("x:1.0-1"), 0);
+    }
+
     use super::*;
 
     #[test]
@@ -203,6 +210,14 @@ pub fn rpmvercmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Compare two `[epoch:]version-release` strings the way rpm does.
+/// The epoch of an `[epoch:]version-release` string (0 when there is none).
+pub fn epoch(rpmevr: &str) -> u64 {
+    match rpmevr.split_once(':') {
+        Some((e, _)) => e.trim().parse().unwrap_or(0),
+        None => 0,
+    }
+}
+
 pub fn rpmevr_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let split = |s: &str| -> (u64, String, String) {
         let (epoch, rest) = s.split_once(':').map_or((0, s), |(e, r)| (e.parse().unwrap_or(0), r));

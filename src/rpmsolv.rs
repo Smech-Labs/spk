@@ -61,6 +61,8 @@ const DISTTYPE_RPM: c_int = 0;
 const SOLVER_SOLVABLE_NAME: Id = 0x02;
 const SOLVER_SOLVABLE_PROVIDES: Id = 0x03;
 const SOLVER_SOLVABLE_ALL: Id = 0x06;
+const SOLVER_SOLVABLE: Id = 0x01;
+const SOLVER_BLACKLIST: Id = 0x0e00;
 const SOLVER_INSTALL: Id = 0x0100;
 const SOLVER_ERASE: Id = 0x0200;
 const SOLVER_UPDATE: Id = 0x0300;
@@ -71,6 +73,13 @@ const SOLVER_FLAG_ALLOW_VENDORCHANGE: c_int = 3;
 const SOLVER_FLAG_ALLOW_UNINSTALL: c_int = 4;
 
 static ALLOW_ERASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static BANNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Builds withdrawn by an `evert` marker: hidden from the solver (see evert.rs).
+pub fn set_banned(list: Vec<String>) {
+    *BANNED.lock().unwrap() = list;
+}
 
 /// `--allowerasing`: let the solver remove installed packages to resolve a conflict.
 pub fn set_allow_erasing(on: bool) {
@@ -135,6 +144,8 @@ pub struct RepoSource {
     pub filelists: Option<String>,
     /// libsolv priority: when several repositories offer a package, the higher number wins.
     pub priority: i32,
+    /// The verified `evert` marker of the repository, when it publishes one (see evert.rs).
+    pub evert: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -420,6 +431,40 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
             }
         }
 
+        let banned = BANNED.lock().unwrap().clone();
+        if !banned.is_empty() {
+            let arch_of = |id: Id| lookup(pool, id, "solvable:arch").unwrap_or_default();
+            for (name, rpmevr, id) in solvables(pool, &repo_spans) {
+                if crate::evert::is_banned(&banned, &name, &rpmevr, &arch_of(id)) {
+                    queue_insert2(&mut job, job.count, SOLVER_BLACKLIST | SOLVER_SOLVABLE, id);
+                }
+            }
+            // An installed build that is withdrawn is not replaced by distro-sync on its own (it still matches the
+            // repository entry), so ask for the best remaining version of that name, when there is one.
+            if let Some((s, e)) = inst {
+                let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for id in s..e {
+                    let Some(name) = lookup(pool, id, "solvable:name").filter(|n| !n.is_empty()) else { continue };
+                    let rpmevr = lookup(pool, id, "solvable:evr").unwrap_or_default();
+                    if !crate::evert::is_banned(&banned, &name, &rpmevr, &arch_of(id)) || !done.insert(name.clone()) {
+                        continue;
+                    }
+                    // Name the exact build: asking by name is already satisfied by the installed, withdrawn one.
+                    let installed_arch = arch_of(id);
+                    let replacement = solvables(pool, &repo_spans)
+                        .into_iter()
+                        .filter(|(n, v, rid)| *n == name && arch_of(*rid) == installed_arch && !crate::evert::is_banned(&banned, n, v, &installed_arch))
+                        .max_by(|a, b| crate::util::rpmevr_cmp(&a.1, &b.1));
+                    if let Some((_, _, rid)) = replacement {
+                        allow_downgrade = true;
+                        queue_insert2(&mut job, job.count, SOLVER_INSTALL | SOLVER_SOLVABLE, rid);
+                    } else {
+                        eprintln!("spk: warning: the installed {name}-{rpmevr} is withdrawn and the repositories offer nothing to replace it");
+                    }
+                }
+            }
+        }
+
         let solv = solver_create(pool);
         // Rebuilt packages may carry a different vendor string than the ones installed from elsewhere.
         solver_set_flag(solv, SOLVER_FLAG_ALLOW_VENDORCHANGE, 1);
@@ -548,7 +593,7 @@ pub fn cmd_plan(args: &[String]) -> Result<(), String> {
     } else {
         Request::Install(names)
     };
-    let repo = RepoSource { name: "repo".to_string(), baseurl, primary, filelists, priority: 0 };
+    let repo = RepoSource { name: "repo".to_string(), baseurl, primary, filelists, priority: 0, evert: None };
     let steps = plan(root.as_deref().unwrap_or("/"), root.is_some(), &arch, &[repo], &request)?;
     let (mut dl, mut inst) = (0u64, 0u64);
     for s in &steps {
@@ -615,7 +660,7 @@ mod tests {
     }
 
     fn repo(primary: String) -> RepoSource {
-        RepoSource { name: "test".into(), baseurl: "https://example.invalid/repo".into(), primary, filelists: None, priority: 0 }
+        RepoSource { name: "test".into(), baseurl: "https://example.invalid/repo".into(), primary, filelists: None, priority: 0, evert: None }
     }
 
     fn names(r: Result<Vec<Step>, String>) -> Vec<String> {

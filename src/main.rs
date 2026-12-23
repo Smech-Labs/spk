@@ -6,6 +6,7 @@ mod exec;
 mod fetch;
 mod json;
 mod repo;
+mod evert;
 mod rpmsolv;
 mod util;
 
@@ -152,8 +153,63 @@ fn is_terminal() -> bool {
     unsafe { isatty(0) == 1 }
 }
 
+/// What the repositories say about an Evert: the builds to hide and, when an Evert is in effect, the
+/// explanation to show. An `upgrade` then becomes a distro-sync, so the system really goes back.
+fn apply_evert(repos: &[RepoSource], request: Request) -> Result<Request, String> {
+    let mut banned = Vec::new();
+    let mut active = false;
+    for r in repos {
+        let Some(path) = &r.evert else { continue };
+        let e = evert::parse(&evert::read(path)?);
+        active = true;
+        let target = e.target.as_deref().map(|t| format!(" (back to {t})")).unwrap_or_default();
+        let reason = e.reason.as_deref().map(|t| format!(": {t}")).unwrap_or_default();
+        if json::on() {
+            json::emit(&format!("{{\"event\":\"evert\",\"repo\":{},\"target\":{},\"reason\":{},\"banned\":{}}}",
+                json::s(&r.name), json::s(e.target.as_deref().unwrap_or("")), json::s(e.reason.as_deref().unwrap_or("")), e.banned.len()));
+        } else {
+            eprintln!("spk: repository '{}' announces an Evert{target}{reason}; {} build(s) are withdrawn", r.name, e.banned.len());
+        }
+        banned.extend(e.banned);
+    }
+    rpmsolv::set_banned(banned);
+    Ok(match request {
+        Request::UpgradeAll if active => {
+            if !json::on() {
+                eprintln!("spk: upgrading as a distro-sync, so that the system goes back to what the repositories offer");
+            }
+            Request::DistroSync(Vec::new())
+        }
+        other => other,
+    })
+}
+
+/// With `--only-repo`: tell the user when a repository that is otherwise enabled still offers a build with a
+/// higher epoch than the one chosen (it would win in a normal solve, and would undo the revert).
+fn warn_higher_epoch(flags: &Flags, root: &str, steps: &[Step]) {
+    let Some(only) = &flags.only_repo else { return };
+    let Ok(mut cfg) = config::load() else { return };
+    if cfg.override_enabled(&flags.disable, &flags.enable).is_err() || cfg.override_enabled(&[only.clone()], &[]).is_err() {
+        return;
+    }
+    let Ok(others) = sources(&cfg, root, flags.cached) else { return };
+    let Ok(all) = rpmsolv::query(root, false, &util::arch(), &others) else { return };
+    for s in steps.iter().filter(|s| s.action != Action::Erase) {
+        let chosen = util::epoch(&s.rpmevr);
+        if let Some(p) = all.iter().filter(|p| p.name == s.name && util::epoch(&p.rpmevr) > chosen).max_by(|a, b| util::rpmevr_cmp(&a.rpmevr, &b.rpmevr)) {
+            if json::on() {
+                json::emit(&format!("{{\"event\":\"warning\",\"kind\":\"higher-epoch\",\"name\":{},\"chosen\":{},\"offered\":{},\"repo\":{}}}",
+                    json::s(&s.name), json::s(&s.rpmevr), json::s(&p.rpmevr), json::s(&p.repo)));
+            } else {
+                eprintln!("spk: warning: repository '{}' still offers {}-{} (a higher epoch than {}); it would win if that repository is used", p.repo, p.name, p.rpmevr, s.rpmevr);
+            }
+        }
+    }
+}
+
 fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Request) -> Result<(), String> {
     let repos = sources(cfg, root, flags.cached)?;
+    let request = apply_evert(&repos, request)?;
     let steps = rpmsolv::plan(root, true, &util::arch(), &repos, &request)?;
     if steps.is_empty() {
         if json::on() {
@@ -164,6 +220,7 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
         }
         return Ok(());
     }
+    warn_higher_epoch(flags, root, &steps);
     for s in steps.iter().filter(|s| s.action == Action::Erase) {
         if PROTECTED.contains(&s.name.as_str()) {
             return Err(format!("this would remove '{}', which spk protects; refusing", s.name));

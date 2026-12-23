@@ -24,7 +24,9 @@ mkrpm() { # name version summary [requires] [post]
   cat > "$top/SPECS/$name.spec" <<SPEC
 Name: $name
 Version: $ver
-Release: 1.smech1
+Release: ${REL:-1.smech1}
+${EPOCH:+Epoch: $EPOCH}
+${EXTRA:+$EXTRA}
 Summary: $3
 License: MIT
 BuildArch: noarch
@@ -189,6 +191,44 @@ check "distro-sync against rolling alone goes back (the snapshot case)" S -y --o
 check "libfoo is 1.0 again after the single-repository sync" rpm --root $SPK_ROOT -q libfoo-1.0
 check "--allowerasing is accepted" S -n --allowerasing upgrade
 check "disable rolling-testing" S repo disable rolling-testing
+
+echo "== distro-sync in depth: epochs, Evert, migration, vendor, obsoletes"
+R2=$W/repo2; P=$(uname -m)
+for d in snap live fed smech; do mkdir -p $R2/$d/$P; done
+EPOCH=1 mkrpm ev-a 0.9 "ev-a with a higher epoch"; cp $top/RPMS/noarch/ev-a-0.9-*.rpm $R2/live/$P/
+mkrpm ev-a 1.0 "ev-a good"; cp $top/RPMS/noarch/ev-a-1.0-*.rpm $R2/snap/$P/
+mkrpm ev-b 1.0 "ev-b good"; cp $top/RPMS/noarch/ev-b-1.0-*.rpm $R2/live/$P/
+mkrpm ev-b 2.0 "ev-b bad build"; cp $top/RPMS/noarch/ev-b-2.0-*.rpm $R2/live/$P/ ; cp $top/RPMS/noarch/ev-b-2.0-*.rpm $W/ev-b-2.0.rpm
+REL=1.fc46 mkrpm mig 1.0 "migration test, Fedora build"; cp $top/RPMS/noarch/mig-1.0-1.fc46.noarch.rpm $W/mig-1.0-1.fc46.rpm
+mkrpm mig 1.0 "migration test, SmechOS build"; cp $top/RPMS/noarch/mig-1.0-1.smech1.noarch.rpm $R2/smech/$P/
+EXTRA="Vendor: Fedora Project" mkrpm ven 1.0 "vendor test, Fedora"; cp $top/RPMS/noarch/ven-1.0-*.rpm $W/ven-1.0-fed.rpm
+REL=2.smech1 EXTRA="Vendor: SmechOS" mkrpm ven 1.0 "vendor test, SmechOS"; cp $top/RPMS/noarch/ven-1.0-2.smech1.noarch.rpm $R2/smech/$P/
+mkrpm oldrel 1.0 "an old package"; cp $top/RPMS/noarch/oldrel-1.0-*.rpm $W/oldrel-1.0.rpm
+EXTRA="Obsoletes: oldrel < 2" mkrpm newrel 1.0 "replaces oldrel"; cp $top/RPMS/noarch/newrel-1.0-*.rpm $R2/smech/$P/
+for d in snap live smech; do createrepo_c -q $R2/$d/$P; done
+printf "evert: 20261219\nreason: ev-b 2.0 is broken\nban: ev-b-2.0-1.smech1.noarch\n" > $W/evert.txt
+modifyrepo_c --compress-type=gz --mdtype=evert $W/evert.txt $R2/live/$P/repodata >/dev/null
+mkdir -p $W/repos2.d; : > $W/repos2.d/x.repo
+for d in snap live smech; do printf "[%s]\nname=%s\nbaseurl=file://%s/%s/\$basearch\nenabled=1\ngpgcheck=0\n\n" $d $d $R2 $d >> $W/repos2.d/x.repo; done
+mkdir -p $W/root2; rpm --root $W/root2 --initdb 2>/dev/null
+S2() { SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 "$SPK" "$@"; }
+sudo -n rpm --root $W/root2 -i --nodeps --nosignature $R2/live/$P/ev-a-0.9-*.rpm $W/ev-b-2.0.rpm $W/mig-1.0-1.fc46.rpm $W/ven-1.0-fed.rpm $W/oldrel-1.0.rpm || ls -la $W/*.rpm
+check "setup: the installed system has epoch 1 ev-a, the bad ev-b, Fedora mig, Fedora ven and oldrel" rpm --root $W/root2 -q ev-a-0.9 ev-b-2.0 mig ven oldrel
+check "the Evert marker is announced and banned builds are withdrawn" bash -c "SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 $SPK -n upgrade 2>&1 | grep -q \"announces an Evert\""
+check "upgrade during an Evert runs as a distro-sync and says so" bash -c "SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 $SPK -n upgrade 2>&1 | grep -q \"as a distro-sync\""
+check "the banned ev-b 2.0 goes back to 1.0" bash -c "SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 $SPK -n upgrade 2>&1 | grep -E \"Downgrading|ev-b\" | grep -q ev-b"
+S2 -y --disablerepo=snap upgrade >/dev/null 2>&1
+check "after the Evert upgrade ev-b is 1.0" rpm --root $W/root2 -q ev-b-1.0
+refuse "a banned build cannot be installed by name" S2 -y install ev-b-2.0
+check "migration: the Fedora build is replaced by the SmechOS build of the same version" bash -c "rpm --root $W/root2 -q --qf %{RELEASE} mig | grep -q smech1"
+check "a vendor change (Fedora to SmechOS) is accepted" bash -c "rpm --root $W/root2 -q --qf %{VENDOR} ven | grep -q SmechOS"
+check "an obsoleted package is replaced" bash -c "rpm --root $W/root2 -q newrel && ! rpm --root $W/root2 -q oldrel"
+check "only-repo against a snapshot downgrades across an epoch" S2 -y --only-repo=snap distro-sync ev-a
+check "ev-a is 1.0 (epoch 0) from the snapshot" rpm --root $W/root2 -q ev-a-1.0
+check "a named distro-sync of several packages works" S2 -y distro-sync mig ven ev-b
+sudo -n rpm --root $W/root2 -e --nodeps ev-a 2>/dev/null; sudo -n rpm --root $W/root2 -i --nodeps --nosignature $R2/live/$P/ev-a-0.9-*.rpm 2>/dev/null
+check "warning when another enabled repository still offers a higher epoch" bash -c "SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 $SPK -n --only-repo=snap distro-sync ev-a 2>&1 | grep -q \"still offers ev-a-1:0.9\""
+check "the same warning is a JSON event" bash -c "SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 $SPK --json -n --only-repo=snap distro-sync ev-a 2>&1 | grep -q higher-epoch"
 
 echo "== json interface (for Discover and other front ends)"
 J() { python3 -c "$1"; }
