@@ -27,6 +27,8 @@ Done so far:
   and the running kernel is never removed.
 - `metalink` and `mirrorlist` repositories, and several `baseurl` entries, with fallback between mirrors.
 - `$releasever` as DNF finds it (`--releasever`, `/etc/dnf/vars`, `system-release(releasever)`), also in `gpgkey`.
+- A freshly built root with an empty `/var/lib/rpm` is read correctly, and a database spk cannot read is an error
+  instead of an empty system.
 - No distribution-specific names in spk: protected packages come from a small built-in list, the `system-release`
   provider and `protected.d` files (spk's and DNF's).
 

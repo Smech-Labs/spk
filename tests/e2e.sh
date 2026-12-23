@@ -284,6 +284,10 @@ refuse "removing the running kernel is refused" S4 -y remove kernel-core
 check "and it is still installed" rpm --root $W/root4 -q kernel-core-4.0
 unset RUNNING
 
+echo "== a freshly built root"
+sudo -n rm -rf $W/root4/var/lib/rpm; sudo -n mkdir -p $W/root4/var/lib/rpm
+check "an empty /var/lib/rpm does not hide the installed packages" bash -c "SPK_ROOT=$W/root4 SPK_REPO_DIR=$W/repos4.d SPK_CACHE_DIR=$W/cache5 $SPK -n remove kernel-core | grep -q Removing"
+
 echo "== json interface (for Discover and other front ends)"
 J() { python3 -c "$1"; }
 check "search --json is a JSON array with the package" bash -c "$SPK --json search library | python3 -c \"import json,sys; d=json.load(sys.stdin); assert any(p['name']=='libfoo' for p in d)\""

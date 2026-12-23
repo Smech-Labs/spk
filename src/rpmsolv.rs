@@ -269,6 +269,18 @@ fn util_join(root: &str, path: &str) -> String {
 
 type Loaded =(*mut Pool, Vec<(c_int, c_int, usize)>, Option<(c_int, c_int)>);
 
+/// libsolv looks in `/var/lib/rpm` whenever that directory exists. A freshly built root can have it empty, with
+/// the database in `/usr/lib/sysimage/rpm` and the usual symlink not yet made: make it.
+fn link_rpmdb(root: &str) {
+    let old = crate::util::under(root, "/var/lib/rpm");
+    let new = crate::util::under(root, "/usr/lib/sysimage/rpm");
+    let empty_dir = std::fs::symlink_metadata(&old).map_or(false, |m| m.is_dir()) && std::fs::read_dir(&old).map_or(false, |mut d| d.next().is_none());
+    let has_db = ["rpmdb.sqlite", "Packages.db", "Packages"].iter().any(|f| new.join(f).exists());
+    if empty_dir && has_db && std::fs::remove_dir(&old).is_ok() {
+        let _ = std::os::unix::fs::symlink("../../usr/lib/sysimage/rpm", &old);
+    }
+}
+
 /// Create a pool holding the installed database (when asked) and every repository. Returns the pool, the
 /// solvable-id range of each repository, and the range of the installed repository.
 unsafe fn load_pool(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource]) -> Result<Loaded, String> {
@@ -280,8 +292,13 @@ unsafe fn load_pool(root: &str, read_installed: bool, arch: &str, repos: &[RepoS
         let installed = repo_create(pool, c"@System".as_ptr());
         // REPO_USE_ROOTDIR makes libsolv read the database of the pool's root instead of the running system's.
         pool_set_rootdir(pool, cstr(root)?.as_ptr());
-        // A root without an RPM database simply has nothing installed yet.
+        link_rpmdb(root);
+        // A root without an RPM database simply has nothing installed yet; one that has packages must be readable.
         let rc = repo_add_rpmdb(installed, std::ptr::null_mut(), REPO_USE_ROOTDIR);
+        if rc != 0 && !crate::exec::installed(root)?.is_empty() {
+            pool_free(pool);
+            return Err(format!("cannot read the RPM database under {root}, although rpm lists installed packages; refusing to continue"));
+        }
         if std::env::var("SPK_DEBUG").is_ok() {
             eprintln!("spk: read RPM database under {root}: rc={rc}, {} installed package(s)", (*installed).nsolvables);
         }
