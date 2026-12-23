@@ -53,15 +53,15 @@ mkrpm app 1.0 "A test application" "libfoo >= 1.0" 'io.open("/usr/share/app/post
 cp $top/RPMS/noarch/app-1.0-*.rpm $W/app-1.0.rpm
 mkrpm libfoo 1.1 "A test library"
 cp $top/RPMS/noarch/libfoo-1.1-*.rpm $W/libfoo-1.1.rpm
-mkrpm smechos-release 1.0 "Release files (protected)"
-cp $top/RPMS/noarch/smechos-release-1.0-*.rpm $W/smechos-release-1.0.rpm
+EXTRA="Provides: system-release" mkrpm distro-release 1.0 "Release files (protected)"
+cp $top/RPMS/noarch/distro-release-1.0-*.rpm $W/distro-release-1.0.rpm
 mkrpm tool-a 1.0 "Tool A"
 cp $top/RPMS/noarch/tool-a-1.0-*.rpm $W/tool-a-1.0.rpm
 mkrpm tool-b 1.0 "Tool B"
 cp $top/RPMS/noarch/tool-b-1.0-*.rpm $W/tool-b-1.0.rpm
 mkrpm unsigned-thing 1.0 "A package nobody signed"
 cp $top/RPMS/noarch/unsigned-thing-1.0-*.rpm $W/unsigned-thing-1.0.rpm
-sign $W/smechos-release-1.0.rpm $W/libfoo-1.0.rpm $W/libfoo-1.1.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm
+sign $W/distro-release-1.0.rpm $W/libfoo-1.0.rpm $W/libfoo-1.1.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm
 
 mkdir -p $W/icons-src/64x64 && printf 'png' > $W/icons-src/64x64/app.png && tar -czf $W/icons.tar.gz -C $W/icons-src .
 cat > $W/catalog.xml <<'XML'
@@ -79,7 +79,7 @@ XML
 gzip -kf $W/catalog.xml
 R=$W/repo
 mkdir -p $R/rolling $R/rolling-testing
-cp $W/libfoo-1.0.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm $W/unsigned-thing-1.0.rpm $W/smechos-release-1.0.rpm $R/rolling/
+cp $W/libfoo-1.0.rpm $W/app-1.0.rpm $W/tool-a-1.0.rpm $W/tool-b-1.0.rpm $W/unsigned-thing-1.0.rpm $W/distro-release-1.0.rpm $R/rolling/
 cp $W/libfoo-1.1.rpm $W/app-1.0.rpm $R/rolling-testing/
 for d in rolling rolling-testing; do
   # spk expands $basearch, so each repository holds a directory per architecture.
@@ -230,6 +230,11 @@ sudo -n rpm --root $W/root2 -e --nodeps ev-a 2>/dev/null; sudo -n rpm --root $W/
 check "warning when another enabled repository still offers a higher epoch" bash -c "SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 $SPK -n --only-repo=snap distro-sync ev-a 2>&1 | grep -q \"still offers ev-a-1:0.9\""
 check "the same warning is a JSON event" bash -c "SPK_ROOT=$W/root2 SPK_REPO_DIR=$W/repos2.d SPK_CACHE_DIR=$W/cache3 $SPK --json -n --only-repo=snap distro-sync ev-a 2>&1 | grep -q higher-epoch"
 
+echo "== protected packages come from the system, not from a built-in distribution name"
+mkdir -p $W/root2/etc/dnf/protected.d; printf "# kept\nnewrel\n" > $W/root2/etc/dnf/protected.d/test.conf
+refuse "a package listed in protected.d cannot be removed" S2 -y remove newrel
+check "it is still installed" rpm --root $W/root2 -q newrel
+
 echo "== json interface (for Discover and other front ends)"
 J() { python3 -c "$1"; }
 check "search --json is a JSON array with the package" bash -c "$SPK --json search library | python3 -c \"import json,sys; d=json.load(sys.stdin); assert any(p['name']=='libfoo' for p in d)\""
@@ -250,9 +255,9 @@ refuse "and tool-b was not installed" rpm --root $SPK_ROOT -q tool-b
 echo "== remove"
 check "remove app" S -y remove app
 refuse "app is gone" rpm --root $SPK_ROOT -q app
-check "a protected package installs" S -y install smechos-release
-refuse "protected packages cannot be removed" S -y remove smechos-release
-check "and is still installed" rpm --root $SPK_ROOT -q smechos-release
+check "a protected package installs" S -y install distro-release
+refuse "protected packages cannot be removed" S -y remove distro-release
+check "and is still installed" rpm --root $SPK_ROOT -q distro-release
 check "clean empties the package cache" S clean
 
 echo

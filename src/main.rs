@@ -1,4 +1,4 @@
-//! spk: the SmechOS package manager. Packages are RPMs; dependency solving is libsolv; installation is
+//! spk: a package manager for RPM systems, meant to replace DNF. Packages are RPMs; dependency solving is libsolv; installation is
 //! done by rpm itself, so scriptlets, triggers and signature checks behave exactly as on any RPM system.
 
 mod config;
@@ -19,8 +19,31 @@ fn version() -> String {
     VERSION.replace('+', ".")
 }
 
-/// Packages that spk refuses to remove: the system would not boot or could not repair itself.
-const PROTECTED: [&str; 8] = ["spk", "rpm", "glibc", "bash", "systemd", "coreutils", "filesystem", "smechos-release"];
+/// Packages that spk refuses to remove on any system: it would not boot or could not repair itself.
+const PROTECTED: [&str; 7] = ["spk", "rpm", "glibc", "bash", "systemd", "coreutils", "filesystem"];
+
+/// The built-in list, plus what the distribution protects: the names in `etc/spk/protected.d/*.conf` and DNF's
+/// `etc/dnf/protected.d/*.conf`, and the installed package that provides `system-release`. DNF's own entries are
+/// left out, so that DNF can be removed by the tool that replaces it.
+fn protected_names(root: &str) -> Vec<String> {
+    let mut names: Vec<String> = PROTECTED.iter().map(|s| s.to_string()).collect();
+    for dir in ["/etc/spk/protected.d", "/etc/dnf/protected.d"] {
+        let Ok(rd) = std::fs::read_dir(util::under(root, dir)) else { continue };
+        for path in rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "conf")) {
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            names.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter(|l| !l.contains("dnf")).map(str::to_string));
+        }
+    }
+    let mut query = std::process::Command::new("rpm");
+    query.args(["--root", root, "-q", "--qf", "%{NAME}\\n", "--whatprovides", "system-release"]);
+    if let Ok(out) = query.output() {
+        if out.status.success() {
+            names.extend(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string));
+        }
+    }
+    names
+}
 
 #[derive(Default)]
 struct Flags {
@@ -55,7 +78,7 @@ fn parse_flags(args: &[String]) -> Flags {
 
 fn usage() {
     println!(
-        "spk {}: the SmechOS package manager (RPM)
+        "spk {}: a package manager for RPM systems
 
 Usage: spk <command> [options]
 
@@ -221,8 +244,9 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
         return Ok(());
     }
     warn_higher_epoch(flags, root, &steps);
+    let protected = protected_names(root);
     for s in steps.iter().filter(|s| s.action == Action::Erase) {
-        if PROTECTED.contains(&s.name.as_str()) {
+        if protected.contains(&s.name) {
             return Err(format!("this would remove '{}', which spk protects; refusing", s.name));
         }
     }

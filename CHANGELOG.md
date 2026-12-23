@@ -23,6 +23,8 @@ Done so far:
 - `evert` marker: a repository can publish repomd data type `evert` listing withdrawn builds. spk hides them, replaces
   installed ones with the best remaining build, and runs `upgrade` as a distro-sync while the marker is present.
 - With `--only-repo`, spk warns when another enabled repository still offers a higher-epoch build.
+- No distribution-specific names in spk: protected packages come from a small built-in list, the `system-release`
+  provider and `protected.d` files (spk's and DNF's).
 
 To do: the Plasma Discover backend is in `github.com/Smech-Labs/smechos-discover-spk` and passes its tests; the install
 test in a real session (Discover installs Firefox) is what is left.

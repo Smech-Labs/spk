@@ -1,7 +1,7 @@
 # spk
 
-spk is the package manager of SmechOS. It manages RPM packages: libsolv solves
-dependencies, `rpm` installs and removes them.
+spk is a package manager for RPM systems, meant as a replacement for DNF on any distribution (not every DNF
+feature is there yet). libsolv solves dependencies, `rpm` installs and removes packages.
 
 ```
 spk install kate          # install, with what it needs
@@ -25,7 +25,12 @@ built-in repositories and no channels: what the files describe is what spk uses.
 `spk repo enable|disable <id>` edits `enabled=` in the file that defines one, and `--enablerepo=<id>` and
 `--disablerepo=<id>` (`*` for all) change it for a single run. Supported keys: `name`,
 `baseurl`, `enabled`, `priority`, `gpgkey`, `gpgcheck` (default on), `repo_gpgcheck`; `$basearch` and
-`$releasever` are expanded. `metalink` and `mirrorlist` are not supported yet. SmechOS ships its repositories as `smechos.repo`, like any other distribution would.
+`$releasever` are expanded. `metalink` and `mirrorlist` are not supported yet.
+
+## Protected packages
+
+spk refuses to remove `spk`, `rpm`, `glibc`, `bash`, `systemd`, `coreutils`, `filesystem`, the package providing
+`system-release`, and the names listed in `/etc/spk/protected.d/*.conf` or `/etc/dnf/protected.d/*.conf`.
 
 ## Trust
 

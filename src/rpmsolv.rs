@@ -563,7 +563,7 @@ pub fn plan(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource], 
 /// spk rpm-plan --primary FILE [--filelists FILE] [--baseurl URL] [--root DIR] [--arch ARCH]
 ///              [--erase | --update | --upgrade-all] [pkg...]
 pub fn cmd_plan(args: &[String]) -> Result<(), String> {
-    let (mut primary, mut filelists, mut baseurl, mut root) = (None, None, String::from("https://rpm.smechlabs.org/rolling"), None);
+    let (mut primary, mut filelists, mut baseurl, mut root) = (None, None, String::from("https://repo.example.invalid"), None);
     let mut arch = std::env::consts::ARCH.to_string();
     let (mut erase, mut update, mut all) = (false, false, false);
     let mut names: Vec<String> = Vec::new();
