@@ -23,6 +23,11 @@ Anthropic's own words:
 
 — Smech, December 2026
 
+## The name
+
+SPK stands for **Smech Package Keeper**. The name follows Alpine Linux's package manager, apk, the Alpine Package
+Keeper.
+
 ## About spk
 
 spk is a package manager for RPM systems, meant as a replacement for DNF on any distribution (not every DNF
