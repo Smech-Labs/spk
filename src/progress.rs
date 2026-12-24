@@ -115,6 +115,8 @@ pub struct RpmProgress {
 pub enum Line {
     /// Redraw the bar: verb, fraction done, detail.
     Bar(&'static str, f64, String),
+    /// An action to report, in our words.
+    Say(String),
     /// Something rpm or a scriptlet has to say.
     Pass,
     Ignore,
@@ -132,6 +134,9 @@ impl RpmProgress {
     }
 
     pub fn read(&mut self, line: &str, verb: &'static str) -> Line {
+        if let Some(debug) = line.strip_prefix("D: ") {
+            return scriptlet(debug).map_or(Line::Ignore, Line::Say);
+        }
         if let Some(p) = line.strip_prefix("%% ") {
             let Ok(p) = p.trim().parse::<f64>() else { return Line::Pass };
             let p = (p / 100.0).clamp(0.0, 1.0);
@@ -143,23 +148,37 @@ impl RpmProgress {
             let what = if self.cleaning { "cleaning up" } else { verb };
             return Line::Bar(what, fraction, format!("{n}/{} {}", self.total, self.current));
         }
+        // -vv also lists every digest and signature it checked; only the ones that did not pass are news
+        let t = line.trim();
+        if t.ends_with(": OK") && (t.contains("digest") || t.contains("ignature")) {
+            return Line::Ignore;
+        }
         match line {
             "Verifying packages..." | "Preparing packages..." | "Updating / installing..." => {
                 self.current.clear();
-                Line::Ignore
+                Line::Pass
             }
             "Cleaning up / removing..." => {
                 (self.cleaning, self.started) = (true, 0);
-                Line::Ignore
+                Line::Pass
             }
             _ if Self::is_label(line) => {
                 self.current = line.to_string();
                 self.started += 1;
-                Line::Pass
+                let what = if self.cleaning { "removing the old" } else { verb };
+                Line::Say(format!("  {what} {line}"))
             }
             _ => Line::Pass,
         }
     }
+}
+
+/// `%post(bash-5.3-1.x86_64): scriptlet start` (or `running <lua> scriptlet.`) from `rpm -vv`; triggers look the same.
+fn scriptlet(debug: &str) -> Option<String> {
+    let rest = debug.strip_prefix('%')?;
+    let (kind, rest) = rest.split_once('(')?;
+    let (package, what) = rest.split_once("): ")?;
+    (what.starts_with("scriptlet start") || what.starts_with("running <")).then(|| format!("  running %{kind} of {package}"))
 }
 
 #[cfg(test)]
@@ -177,11 +196,17 @@ mod tests {
     #[test]
     fn follows_rpm_output() {
         let mut p = RpmProgress::new(2);
-        assert_eq!(p.read("Verifying packages...", "installing"), Line::Ignore);
+        assert_eq!(p.read("Verifying packages...", "installing"), Line::Pass);
+        assert_eq!(p.read("D: recording tsort relations", "installing"), Line::Ignore);
+        assert_eq!(p.read("    Header SHA256 digest: OK", "installing"), Line::Ignore);
+        assert_eq!(p.read("    Header SHA256 digest: BAD", "installing"), Line::Pass);
+        assert_eq!(p.read("D: %post(bbb-1-1.noarch): running <lua> scriptlet.", "installing"), Line::Say("  running %post of bbb-1-1.noarch".into()));
+        assert_eq!(p.read("D: %preun(a-1-1.noarch): scriptlet start", "installing"), Line::Say("  running %preun of a-1-1.noarch".into()));
+        assert_eq!(p.read("D: %preun(a-1-1.noarch): waitpid(1) rc 1 status 0", "installing"), Line::Ignore);
         assert_eq!(p.read("%% 50.000000", "installing"), Line::Bar("preparing", 0.5, String::new()));
-        assert_eq!(p.read("bbb-1-1.noarch", "installing"), Line::Pass);
+        assert_eq!(p.read("bbb-1-1.noarch", "installing"), Line::Say("  installing bbb-1-1.noarch".into()));
         assert_eq!(p.read("%% 100.000000", "installing"), Line::Bar("installing", 0.5, "1/2 bbb-1-1.noarch".into()));
-        assert_eq!(p.read("aaa-1-1.noarch", "installing"), Line::Pass);
+        assert_eq!(p.read("aaa-1-1.noarch", "installing"), Line::Say("  installing aaa-1-1.noarch".into()));
         assert_eq!(p.read("%% 50.000000", "installing"), Line::Bar("installing", 0.75, "2/2 aaa-1-1.noarch".into()));
         assert_eq!(p.read("warning: a scriptlet said this", "installing"), Line::Pass);
     }

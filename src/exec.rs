@@ -6,7 +6,7 @@ use crate::rpmsolv::{Action, Step};
 use std::os::fd::AsFd;
 use crate::progress;
 use crate::util;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -72,37 +72,38 @@ fn nevra_for_erase(s: &Step) -> String {
     format!("{}-{}.{}", s.name, rpmevr, s.arch)
 }
 
-/// Run rpm. On a terminal its output is turned into the progress bar; `count` is the number of packages.
+/// Run rpm and report every action it takes; on a terminal with the progress bar. `count` is the number of packages.
 fn run(c: &mut Command, verb: &'static str, count: usize) -> Result<ExitStatus, String> {
     let cannot = |e: std::io::Error| format!("cannot run rpm: {e}");
-    if !progress::wanted() {
+    if crate::json::on() {
         return c.status().map_err(cannot);
     }
-    c.arg("--percent").stdout(Stdio::piped()).stderr(Stdio::piped());
+    // -vv names each scriptlet and trigger as it runs. One pipe for both streams keeps the order.
+    let (from, to) = std::io::pipe().map_err(cannot)?;
+    c.arg("-vv").arg("--percent").stdout(to.try_clone().map_err(cannot)?).stderr(to);
     let mut child = c.spawn().map_err(cannot)?;
-    let (send, lines) = mpsc::channel::<(bool, String)>();
-    fn forward(from: impl Read + Send + 'static, is_stdout: bool, to: mpsc::Sender<(bool, String)>) {
-        std::thread::spawn(move || {
-            for line in BufReader::new(from).split(b'\n').map_while(Result::ok) {
-                if to.send((is_stdout, String::from_utf8_lossy(&line).into_owned())).is_err() {
-                    break;
-                }
+    // the command still holds the writing ends
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    let (send, lines) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(from).split(b'\n').map_while(Result::ok) {
+            if send.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                break;
             }
-        });
-    }
-    forward(child.stdout.take().ok_or("no output from rpm")?, true, send.clone());
-    forward(child.stderr.take().ok_or("no output from rpm")?, false, send);
-    let mut bar = progress::Bar::new(verb, true);
+        }
+    });
+    let live = progress::wanted();
+    let mut bar = progress::Bar::new(verb, live);
     let mut parser = progress::RpmProgress::new(count);
     let mut exited = None;
     loop {
         match lines.recv_timeout(Duration::from_millis(200)) {
-            Ok((true, line)) => match parser.read(&line, verb) {
+            Ok(line) => match parser.read(&line, verb) {
                 progress::Line::Bar(what, fraction, detail) => bar.set(what, fraction, &detail),
+                progress::Line::Say(text) => bar.line(&text),
                 progress::Line::Pass => bar.line(&line),
                 progress::Line::Ignore => {}
             },
-            Ok((false, line)) => bar.line(&line),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             // A scriptlet may leave a process behind that keeps the pipes open; do not wait for it.
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -124,10 +125,71 @@ fn run(c: &mut Command, verb: &'static str, count: usize) -> Result<ExitStatus, 
     Ok(status)
 }
 
+/// The scriptlets a package (a file, or an installed one) brings for `tags`, such as " %pre %post".
+fn scriptlets(root: &str, query: &[&str], tags: &[(&str, &str)]) -> String {
+    let format: String = tags.iter().map(|(tag, name)| format!("%|{tag}?{{ %%{name}}}|")).collect();
+    let mut c = rpm_with_root("rpm", root);
+    c.args(query).args(["--nosignature", "--qf", &format]);
+    c.output().map_or_else(|_| String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Say what applying the transaction would do and let rpm test it. Nothing on the system changes.
+pub fn simulate(root: &str, steps: &[Step], files: &[Option<PathBuf>]) -> Result<(), String> {
+    println!("\nSimulating; nothing will be changed:");
+    for (s, f) in steps.iter().zip(files) {
+        match f {
+            Some(f) if s.action != Action::Erase => {
+                println!("  would {} {}", s.action.word(), s.nevra());
+                let runs = scriptlets(root, &["-qp", &f.to_string_lossy()], &[("PRETRANS", "pretrans"), ("PREIN", "pre"), ("POSTIN", "post"), ("POSTTRANS", "posttrans")]);
+                if !runs.is_empty() {
+                    println!("    would run{runs}");
+                }
+                if matches!(s.action, Action::Upgrade | Action::Downgrade | Action::Reinstall) && !s.installonly {
+                    println!("    would remove the version of {} that is installed now", s.name);
+                }
+            }
+            _ => {
+                println!("  would remove {}", s.nevra());
+                let runs = scriptlets(root, &["-q", &nevra_for_erase(s)], &[("PREUN", "preun"), ("POSTUN", "postun")]);
+                if !runs.is_empty() {
+                    println!("    would run{runs}");
+                }
+            }
+        }
+    }
+    println!("Triggers of other packages are not predicted. Signatures are checked at the real installation.");
+    let installs: Vec<(&Step, &PathBuf)> = steps.iter().zip(files).filter_map(|(s, f)| f.as_ref().filter(|_| s.action != Action::Erase).map(|f| (s, f))).collect();
+    let mut tests = Vec::new();
+    for (mode, keep) in [("-U", false), ("-i", true)] {
+        let set: Vec<_> = installs.iter().filter(|(s, _)| s.installonly == keep).collect();
+        if !set.is_empty() {
+            let mut c = rpm_with_root("rpm", root);
+            c.args([mode, "--test", "--nosignature", "--oldpackage", "--replacepkgs"]).args(set.iter().map(|(_, f)| f));
+            tests.push(c);
+        }
+    }
+    let erases: Vec<String> = steps.iter().filter(|s| s.action == Action::Erase).map(nevra_for_erase).collect();
+    if !erases.is_empty() {
+        let mut c = rpm_with_root("rpm", root);
+        c.args(["-e", "--test"]).args(&erases);
+        tests.push(c);
+    }
+    for mut c in tests {
+        if !c.status().map_err(|e| format!("cannot run rpm: {e}"))?.success() {
+            return Err("rpm's test found a problem (above)".to_string());
+        }
+    }
+    println!("rpm's test passed.");
+    Ok(())
+}
+
 /// Apply the transaction. `files[i]` is the downloaded package for `steps[i]` (None for erases).
 /// With `gpgcheck`, rpm itself refuses packages whose digests or signatures are missing or invalid.
 pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bool, keys: &[String]) -> Result<(), String> {
     for k in keys {
+        if !crate::json::on() {
+            println!("  importing the key {k}");
+        }
         import_key(root, k)?;
     }
     let installs: Vec<(&Step, &PathBuf)> = steps.iter().zip(files).filter_map(|(s, f)| f.as_ref().filter(|_| s.action != Action::Erase).map(|f| (s, f))).collect();

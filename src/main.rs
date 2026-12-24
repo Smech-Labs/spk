@@ -159,19 +159,35 @@ fn print_plan(steps: &[Step]) {
     println!("\nDownload size: {}", util::human(dl));
 }
 
-fn confirm(flags: &Flags) -> bool {
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Yes,
+    No,
+    Simulate,
+}
+
+/// Anything that is not clearly yes or simulate means no.
+fn answer(line: &str) -> Answer {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Answer::Yes,
+        "s" | "simulate" => Answer::Simulate,
+        _ => Answer::No,
+    }
+}
+
+fn confirm(flags: &Flags) -> Answer {
     if flags.yes {
-        return true;
+        return Answer::Yes;
     }
     if !is_terminal() {
         eprintln!("spk: not a terminal and no -y given; nothing was changed");
-        return false;
+        return Answer::No;
     }
-    print!("Proceed? [y/N] ");
+    print!("Proceed? [Y/N/S] ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
-    matches!(line.trim(), "y" | "Y" | "yes")
+    answer(&line)
 }
 
 fn is_terminal() -> bool {
@@ -273,14 +289,35 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
     if root == "/" && !util::is_root() {
         return Err("changing the system needs root; run it with sudo".to_string());
     }
-    if !confirm(flags) {
-        return Err("canceled".to_string());
-    }
     let cache = util::cache_dir(root);
-    if !json::on() {
-        println!("\nDownloading:");
+    let download = || {
+        if !json::on() && steps.iter().any(|s| s.action != Action::Erase) {
+            println!("\nDownloading:");
+        }
+        fetch::download(&steps, &cache, false)
+    };
+    let mut downloaded = None;
+    loop {
+        match confirm(flags) {
+            Answer::Yes => break,
+            Answer::No => return Err("canceled".to_string()),
+            Answer::Simulate => {
+                let files = match downloaded.take() {
+                    Some(files) => files,
+                    None => download()?,
+                };
+                if let Err(e) = exec::simulate(root, &steps, &files) {
+                    eprintln!("spk: {e}");
+                }
+                downloaded = Some(files);
+                println!();
+            }
+        }
     }
-    let files = fetch::download(&steps, &cache, false)?;
+    let files = match downloaded {
+        Some(files) => files,
+        None => download()?,
+    };
     let gpgcheck = steps.iter().filter(|s| s.action != Action::Erase).all(|s| cfg.find(&s.repo).is_none_or(|r| r.gpgcheck));
     let mut keys: Vec<String> = cfg.active().iter().filter(|r| r.gpgcheck).filter_map(|r| r.gpgkey.clone()).filter(|k| std::path::Path::new(k).exists()).collect();
     keys.sort();
@@ -520,5 +557,19 @@ fn main() {
     })();
     if let Err(e) = result {
         fail(&e);
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn answers() {
+        assert_eq!(answer("Y\n"), Answer::Yes);
+        assert_eq!(answer(" s "), Answer::Simulate);
+        for no in ["n", "", "\n", "sure", "yess"] {
+            assert_eq!(answer(no), Answer::No);
+        }
     }
 }

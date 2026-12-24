@@ -5,6 +5,8 @@
 Release criterion (Smech): Plasma Discover recognizes spk, picks it as a backend and installs Firefox.
 
 Done so far:
+- The confirmation asks `[Y/N/S]` (yes, no, simulate); simulating lists every action, has rpm test it and changes nothing.
+- Every action is reported while it happens: phases, packages, scriptlets, triggers and key imports.
 - A progress bar of spk's own for downloading, installing and removing packages, shown on terminals only.
 - A metalink server that lags behind the mirrors no longer breaks updates: cached, already verified metadata is kept
   when a mirror serves exactly it and the metalink only knows older files. Found by the Discover install test.
