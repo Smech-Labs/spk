@@ -38,7 +38,7 @@ fn metalink(text: &str) -> Mirrors {
         }
     }
     // stable: mirrors of equal preference stay in the server's order
-    urls.sort_by(|a, b| b.0.cmp(&a.0));
+    urls.sort_by_key(|u| std::cmp::Reverse(u.0));
     out.bases = urls.into_iter().map(|(_, u)| u).collect();
     out
 }

@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 
 const JOBS: usize = 4;
 
+/// One slot per step, filled when its download ends.
+type Downloads = Vec<Option<Result<PathBuf, String>>>;
+
 /// Where a package is cached: `<cache>/packages/<repo>/<file>`.
 pub fn package_path(cache: &Path, step: &Step) -> PathBuf {
     cache.join("packages").join(&step.repo).join(util::file_name(&step.location))
@@ -64,7 +67,7 @@ pub fn download(steps: &[Step], cache: &Path, quiet: bool) -> Result<Vec<Option<
     let todo: VecDeque<usize> = steps.iter().enumerate().filter(|(_, s)| s.action != Action::Erase).map(|(i, _)| i).collect();
     let total = todo.len();
     let queue = Arc::new(Mutex::new(todo));
-    let results: Arc<Mutex<Vec<Option<Result<PathBuf, String>>>>> = Arc::new(Mutex::new(vec![None; steps.len()]));
+    let results: Arc<Mutex<Downloads>> = Arc::new(Mutex::new(vec![None; steps.len()]));
     let done = Arc::new(Mutex::new(0usize));
     let live = !quiet && crate::progress::wanted() && total > 0;
     let bar = Arc::new(Mutex::new(crate::progress::Bar::new("downloading", live)));

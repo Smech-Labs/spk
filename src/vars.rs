@@ -63,7 +63,7 @@ pub fn load(root: &str) -> Vec<(String, String)> {
     set(&mut vars, "basearch", util::arch());
     set(&mut vars, "arch", util::arch());
     // longest name first, so that $releasever_major is not read as $releasever
-    vars.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    vars.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     vars
 }
 
