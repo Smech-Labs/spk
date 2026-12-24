@@ -5,6 +5,10 @@
 Release criterion (Smech): Plasma Discover recognizes spk, picks it as a backend and installs Firefox.
 
 Done so far:
+- A metalink server that lags behind the mirrors no longer breaks updates: cached, already verified metadata is kept
+  when a mirror serves exactly it and the metalink only knows older files. Found by the Discover install test.
+- A checksum that cannot be computed is reported as that, not as a mirror mismatch.
+- A running smech-linux kernel is protected like any other kernel.
 - Repository files are read from all the directories DNF uses, including `/usr/share/dnf5/repos.d` (where Fedora
   Rawhide now ships them) and the override directories; `spk repo enable|disable` writes an override for a packaged
   file instead of editing it. Found by the release test: spk saw no repositories on a current Fedora.

@@ -6,6 +6,8 @@ pub struct Mirrors {
     pub bases: Vec<String>,
     /// Checksums (algorithm, hex) a metalink accepts for repomd.xml: the current one and recent ones.
     pub repomd_sums: Vec<(String, String)>,
+    /// When the current repomd.xml of a metalink was made (seconds since the epoch).
+    pub timestamp: Option<u64>,
 }
 
 fn base_of(url: &str) -> Option<String> {
@@ -25,6 +27,8 @@ fn metalink(text: &str) -> Mirrors {
             }
         }
     }
+    // the first one is the current file's; the alternates follow
+    out.timestamp = text.split_once("<mm0:timestamp>").and_then(|(_, r)| r.split('<').next()?.trim().parse().ok());
     let mut urls: Vec<(u32, String)> = Vec::new();
     for chunk in text.split("<url ").skip(1) {
         let Some((attrs, rest)) = chunk.split_once('>') else { continue };
@@ -45,7 +49,7 @@ pub fn parse(text: &str) -> Mirrors {
         return metalink(text);
     }
     let bases = text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(base_of).collect();
-    Mirrors { bases, repomd_sums: Vec::new() }
+    Mirrors { bases, repomd_sums: Vec::new(), timestamp: None }
 }
 
 #[cfg(test)]
@@ -54,11 +58,12 @@ mod tests {
 
     #[test]
     fn reads_a_metalink() {
-        let m = parse(r#"<metalink><file name="repomd.xml"><verification><hash type="md5">x</hash><hash type="sha256">AB12</hash></verification>
+        let m = parse(r#"<metalink><file name="repomd.xml"><mm0:timestamp>200</mm0:timestamp><mm0:timestamp>100</mm0:timestamp><verification><hash type="md5">x</hash><hash type="sha256">AB12</hash></verification>
           <resources><url protocol="rsync" preference="100">rsync://r/repodata/repomd.xml</url>
           <url protocol="http" preference="90">http://b/os/repodata/repomd.xml</url>
           <url protocol="https" preference="99">https://a/os/repodata/repomd.xml</url></resources></file></metalink>"#);
         assert_eq!(m.bases, vec!["https://a/os", "http://b/os"]);
+        assert_eq!(m.timestamp, Some(200));
         assert_eq!(m.repomd_sums, vec![("sha256".to_string(), "ab12".to_string())]);
     }
 

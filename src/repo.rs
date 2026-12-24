@@ -181,7 +181,7 @@ fn install_catalog(repo: &Repo, entries: &[DataEntry], base: &str, dir: &Path, r
 fn candidates(repo: &Repo, dir: &Path) -> Result<Mirrors, String> {
     if !repo.baseurl.is_empty() {
         let bases = std::iter::once(&repo.baseurl).chain(&repo.more_baseurls).map(|u| u.trim_end_matches('/').to_string()).collect();
-        return Ok(Mirrors { bases, repomd_sums: Vec::new() });
+        return Ok(Mirrors { bases, repomd_sums: Vec::new(), timestamp: None });
     }
     let url = repo.metalink.as_deref().or(repo.mirrorlist.as_deref()).ok_or(format!("repository '{}' has no address", repo.name))?;
     let file = dir.join("mirrors");
@@ -201,7 +201,7 @@ fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
     let found = candidates(repo, &dir)?;
     let mut last = String::new();
     for base in found.bases.iter().take(MIRRORS_TRIED) {
-        match refresh_from(repo, root, &dir, base, &found.repomd_sums) {
+        match refresh_from(repo, root, &dir, base, &found) {
             Ok(source) => {
                 std::fs::write(dir.join("base"), base).map_err(|e| e.to_string())?;
                 return Ok(source);
@@ -217,14 +217,33 @@ fn refresh_one(repo: &Repo, root: &str) -> Result<RepoSource, String> {
     Err(last)
 }
 
-fn refresh_from(repo: &Repo, root: &str, dir: &Path, base: &str, repomd_sums: &[(String, String)]) -> Result<RepoSource, String> {
+/// The newest `<timestamp>` of a repomd.xml, which is what a metalink calls the time of the file.
+fn repomd_time(text: &str) -> Option<u64> {
+    text.split("<timestamp>").skip(1).filter_map(|c| c.split('<').next()?.trim().parse::<f64>().ok()).map(|t| t as u64).max()
+}
+
+/// A metalink server can lag behind the mirrors: it then lists only files older than one already verified here.
+/// That one (and nothing else) is still accepted.
+fn metalink_is_behind(cached: &Path, new: &Path, metalink: Option<u64>) -> bool {
+    let cached_time = std::fs::read_to_string(cached).ok().and_then(|t| repomd_time(&t));
+    same_file(cached, new) && matches!((metalink, cached_time), (Some(m), Some(c)) if m < c)
+}
+
+fn refresh_from(repo: &Repo, root: &str, dir: &Path, base: &str, found: &Mirrors) -> Result<RepoSource, String> {
     let (base, dir) = (base.to_string(), dir.to_path_buf());
     let new_md = dir.join("repomd.xml.new");
     let new_asc = dir.join("repomd.xml.asc.new");
     let unreachable = |e: String| format!("repository '{}' is unreachable: {e}", repo.name);
     fetch(&format!("{base}/repodata/repomd.xml"), &new_md).map_err(unreachable)?;
-    if !repomd_sums.is_empty() && !repomd_sums.iter().any(|(algo, sum)| util::hash_file(algo, &new_md).is_ok_and(|h| h == *sum)) {
-        return Err(format!("repository '{}': repomd.xml does not match the metalink (stale or tampered mirror)", repo.name));
+    let mut listed = found.repomd_sums.is_empty();
+    for (algo, sum) in &found.repomd_sums {
+        listed = listed || util::hash_file(algo, &new_md).map_err(|e| format!("repository '{}': cannot check repomd.xml: {e}", repo.name))? == *sum;
+    }
+    if !listed {
+        if !metalink_is_behind(&dir.join("repomd.xml"), &new_md, found.timestamp) {
+            return Err(format!("repository '{}': repomd.xml does not match the metalink (stale or tampered mirror)", repo.name));
+        }
+        eprintln!("spk: warning: the metalink of '{}' is older than the cached metadata; keeping the cached metadata", repo.name);
     }
     if repo.repo_gpgcheck {
         let key = repo.gpgkey.as_deref().ok_or(format!("repository '{}' asks for signed metadata but has no gpgkey", repo.name))?;
@@ -374,5 +393,27 @@ mod catalog_tests {
         assert_eq!(catalog_ext("repodata/abc-catalog.xml.xz"), Some("xz"));
         assert_eq!(catalog_ext("repodata/abc-catalog.xml"), None);
         assert_eq!(catalog_ext("repodata/abc-catalog.xml.bz2"), None);
+    }
+}
+
+#[cfg(test)]
+mod metalink_lag_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_cached_file_passes_a_metalink_that_is_behind() {
+        let dir = std::env::temp_dir().join(format!("spk-lag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cached, new) = (dir.join("repomd.xml"), dir.join("repomd.xml.new"));
+        let md = "<repomd><data type=\"primary\"><timestamp>200</timestamp></data></repomd>";
+        std::fs::write(&cached, md).unwrap();
+        std::fs::write(&new, md).unwrap();
+        assert!(metalink_is_behind(&cached, &new, Some(100)));
+        assert!(!metalink_is_behind(&cached, &new, Some(200)));
+        assert!(!metalink_is_behind(&cached, &new, Some(300)));
+        assert!(!metalink_is_behind(&cached, &new, None));
+        std::fs::write(&new, md.replace("primary", "other")).unwrap();
+        assert!(!metalink_is_behind(&cached, &new, Some(100)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
