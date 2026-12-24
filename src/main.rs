@@ -5,6 +5,7 @@ mod config;
 mod exec;
 mod fetch;
 mod json;
+mod progress;
 mod repo;
 mod evert;
 mod installonly;

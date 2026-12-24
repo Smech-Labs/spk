@@ -4,9 +4,13 @@
 
 use crate::rpmsolv::{Action, Step};
 use std::os::fd::AsFd;
+use crate::progress;
 use crate::util;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn rpm_with_root(program: &str, root: &str) -> Command {
     let mut c = Command::new(program);
@@ -68,6 +72,58 @@ fn nevra_for_erase(s: &Step) -> String {
     format!("{}-{}.{}", s.name, rpmevr, s.arch)
 }
 
+/// Run rpm. On a terminal its output is turned into the progress bar; `count` is the number of packages.
+fn run(c: &mut Command, verb: &'static str, count: usize) -> Result<ExitStatus, String> {
+    let cannot = |e: std::io::Error| format!("cannot run rpm: {e}");
+    if !progress::wanted() {
+        return c.status().map_err(cannot);
+    }
+    c.arg("--percent").stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(cannot)?;
+    let (send, lines) = mpsc::channel::<(bool, String)>();
+    fn forward(from: impl Read + Send + 'static, is_stdout: bool, to: mpsc::Sender<(bool, String)>) {
+        std::thread::spawn(move || {
+            for line in BufReader::new(from).split(b'\n').map_while(Result::ok) {
+                if to.send((is_stdout, String::from_utf8_lossy(&line).into_owned())).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    forward(child.stdout.take().ok_or("no output from rpm")?, true, send.clone());
+    forward(child.stderr.take().ok_or("no output from rpm")?, false, send);
+    let mut bar = progress::Bar::new(verb, true);
+    let mut parser = progress::RpmProgress::new(count);
+    let mut exited = None;
+    loop {
+        match lines.recv_timeout(Duration::from_millis(200)) {
+            Ok((true, line)) => match parser.read(&line, verb) {
+                progress::Line::Bar(what, fraction, detail) => bar.set(what, fraction, &detail),
+                progress::Line::Pass => bar.line(&line),
+                progress::Line::Ignore => {}
+            },
+            Ok((false, line)) => bar.line(&line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // A scriptlet may leave a process behind that keeps the pipes open; do not wait for it.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if exited.is_some() {
+                    break;
+                }
+                exited = child.try_wait().map_err(cannot)?;
+            }
+        }
+    }
+    let status = match exited {
+        Some(s) => s,
+        None => child.wait().map_err(cannot)?,
+    };
+    if status.success() {
+        bar.set(verb, 1.0, &format!("{count}/{count}"));
+    }
+    bar.finish();
+    Ok(status)
+}
+
 /// Apply the transaction. `files[i]` is the downloaded package for `steps[i]` (None for erases).
 /// With `gpgcheck`, rpm itself refuses packages whose digests or signatures are missing or invalid.
 pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bool, keys: &[String]) -> Result<(), String> {
@@ -111,7 +167,7 @@ pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bo
                 c.stdout(std::process::Stdio::from(fd));
             }
         }
-        let st = c.status().map_err(|e| format!("cannot run rpm: {e}"))?;
+        let st = run(&mut c, "installing", set.len())?;
         if !st.success() {
             return Err(format!("rpm could not complete the installation ({st}); nothing after this point was done"));
         }
@@ -129,7 +185,7 @@ pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bo
                 c.stdout(std::process::Stdio::from(fd));
             }
         }
-        let st = c.status().map_err(|e| format!("cannot run rpm: {e}"))?;
+        let st = run(&mut c, "removing", erases.len())?;
         if !st.success() {
             return Err(format!("rpm could not complete the removal ({st})"));
         }
