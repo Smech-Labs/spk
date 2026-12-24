@@ -343,8 +343,10 @@ pub struct Pkg {
 
 /// Every package of the installed database (when asked) and the repositories.
 pub fn query(root: &str, read_installed: bool, arch: &str, repos: &[RepoSource]) -> Result<Vec<Pkg>, String> {
+    // Nothing shown here comes from the file lists, and they are most of the metadata: only the solver needs them.
+    let repos: Vec<RepoSource> = repos.iter().map(|r| RepoSource { filelists: None, ..r.clone() }).collect();
     unsafe {
-        let (pool, ranges, inst) = load_pool(root, read_installed, arch, repos)?;
+        let (pool, ranges, inst) = load_pool(root, read_installed, arch, &repos)?;
         let key = |k: &str| pool_str2id(pool, cstr(k).unwrap().as_ptr(), 0);
         let mut out = Vec::new();
         let mut spans: Vec<(c_int, c_int, String, bool)> = ranges.iter().map(|(s, e, i)| (*s, *e, repos[*i].name.clone(), false)).collect();
