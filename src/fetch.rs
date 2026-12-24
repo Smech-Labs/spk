@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 
 const JOBS: usize = 4;
 
+/// One slot per step, filled when its download ends.
+type Downloads = Vec<Option<Result<PathBuf, String>>>;
+
 /// Where a package is cached: `<cache>/packages/<repo>/<file>`.
 pub fn package_path(cache: &Path, step: &Step) -> PathBuf {
     cache.join("packages").join(&step.repo).join(util::file_name(&step.location))
@@ -64,27 +67,35 @@ pub fn download(steps: &[Step], cache: &Path, quiet: bool) -> Result<Vec<Option<
     let todo: VecDeque<usize> = steps.iter().enumerate().filter(|(_, s)| s.action != Action::Erase).map(|(i, _)| i).collect();
     let total = todo.len();
     let queue = Arc::new(Mutex::new(todo));
-    let results: Arc<Mutex<Vec<Option<Result<PathBuf, String>>>>> = Arc::new(Mutex::new(vec![None; steps.len()]));
+    let results: Arc<Mutex<Downloads>> = Arc::new(Mutex::new(vec![None; steps.len()]));
     let done = Arc::new(Mutex::new(0usize));
+    let live = !quiet && crate::progress::wanted() && total > 0;
+    let bar = Arc::new(Mutex::new(crate::progress::Bar::new("downloading", live)));
     std::thread::scope(|scope| {
+        let mut workers = Vec::new();
         for _ in 0..JOBS.min(total.max(1)) {
-            let (queue, results, done) = (queue.clone(), results.clone(), done.clone());
-            scope.spawn(move || loop {
+            let (queue, results, done, bar) = (queue.clone(), results.clone(), done.clone(), bar.clone());
+            workers.push(scope.spawn(move || loop {
                 let i = match queue.lock().unwrap().pop_front() {
                     Some(i) => i,
                     None => break,
                 };
                 let r = download_one(&steps[i], cache);
-                if !quiet {
+                if crate::json::on() {
                     let mut n = done.lock().unwrap();
                     *n += 1;
-                    match &r {
-                        Ok(_) => println!("  [{}/{}] {}", *n, total, steps[i].nevra()),
-                        Err(_) => println!("  [{}/{}] {} FAILED", *n, total, steps[i].nevra()),
-                    }
+                    crate::json::emit(&format!("{{\"event\":\"downloaded\",\"done\":{},\"total\":{},\"name\":{},\"ok\":{}}}", *n, total, crate::json::s(&steps[i].nevra()), r.is_ok()));
+                } else if !quiet {
+                    let mut n = done.lock().unwrap();
+                    *n += 1;
+                    let failed = if r.is_err() { " FAILED" } else { "" };
+                    bar.lock().unwrap().line(&format!("  [{}/{}] {}{failed}", *n, total, steps[i].nevra()));
                 }
                 results.lock().unwrap()[i] = Some(r);
-            });
+            }));
+        }
+        if live {
+            watch(steps, cache, &bar, || workers.iter().all(|w| w.is_finished()));
         }
     });
     let results = Arc::try_unwrap(results).map_err(|_| "internal error collecting downloads")?.into_inner().unwrap();
@@ -97,6 +108,34 @@ pub fn download(steps: &[Step], cache: &Path, quiet: bool) -> Result<Vec<Option<
         }
     }
     Ok(out)
+}
+
+/// Redraw the download bar from the sizes of the files on disk until `finished`.
+fn watch(steps: &[Step], cache: &Path, bar: &Mutex<crate::progress::Bar>, finished: impl Fn() -> bool) {
+    let wanted = || steps.iter().filter(|s| s.action != Action::Erase);
+    let total: u64 = wanted().map(|s| s.download_size).sum();
+    let on_disk = || -> u64 {
+        wanted()
+            .map(|s| {
+                let dest = package_path(cache, s);
+                let size = std::fs::metadata(&dest).or_else(|_| std::fs::metadata(format!("{}.part", dest.display())));
+                size.map_or(0, |m| m.len().min(s.download_size))
+            })
+            .sum()
+    };
+    let (start, before) = (std::time::Instant::now(), on_disk());
+    loop {
+        let last = finished();
+        let have = on_disk();
+        let speed = (have.saturating_sub(before) as f64 / start.elapsed().as_secs_f64().max(0.5)) as u64;
+        let detail = format!("{} of {}  {}/s", util::human(have), util::human(total), util::human(speed));
+        bar.lock().unwrap().set("downloading", have as f64 / total.max(1) as f64, &detail);
+        if last {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    bar.lock().unwrap().finish();
 }
 
 /// Delete cached packages.
