@@ -65,9 +65,8 @@ pub fn fetch(url: &str, dest: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&part);
     let mut cmd = Command::new("curl");
     cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "20", "-o"]).arg(&part).arg(url);
-    util::run(&mut cmd, &format!("downloading {url}")).map_err(|e| {
+    util::run(&mut cmd, &format!("downloading {url}")).inspect_err(|_e| {
         let _ = std::fs::remove_file(&part);
-        e
     })?;
     std::fs::rename(&part, dest).map_err(|e| format!("cannot move {} into place: {e}", dest.display()))
 }
@@ -224,7 +223,7 @@ fn refresh_from(repo: &Repo, root: &str, dir: &Path, base: &str, repomd_sums: &[
     let new_asc = dir.join("repomd.xml.asc.new");
     let unreachable = |e: String| format!("repository '{}' is unreachable: {e}", repo.name);
     fetch(&format!("{base}/repodata/repomd.xml"), &new_md).map_err(unreachable)?;
-    if !repomd_sums.is_empty() && !repomd_sums.iter().any(|(algo, sum)| util::hash_file(algo, &new_md).map_or(false, |h| h == *sum)) {
+    if !repomd_sums.is_empty() && !repomd_sums.iter().any(|(algo, sum)| util::hash_file(algo, &new_md).is_ok_and(|h| h == *sum)) {
         return Err(format!("repository '{}': repomd.xml does not match the metalink (stale or tampered mirror)", repo.name));
     }
     if repo.repo_gpgcheck {
@@ -306,7 +305,7 @@ pub fn cached(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
         });
     }
     if out.is_empty() {
-        return Err(format!("no repository is enabled. See: spk repo list"));
+        return Err("no repository is enabled. See: spk repo list".to_string());
     }
     Ok(out)
 }
@@ -315,7 +314,7 @@ pub fn cached(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
 pub fn refresh(cfg: &Config, root: &str) -> Result<Vec<RepoSource>, String> {
     let active = cfg.active();
     if active.is_empty() {
-        return Err(format!("no repository is enabled. See: spk repo list"));
+        return Err("no repository is enabled. See: spk repo list".to_string());
     }
     active.into_iter().map(|r| refresh_one(r, root)).collect()
 }

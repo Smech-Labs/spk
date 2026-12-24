@@ -233,7 +233,7 @@ unsafe fn lookup(pool: *mut Pool, id: Id, key: &str) -> Option<String> {
 
 /// Whether the package's name or one of its provides is on the install-only list.
 unsafe fn is_installonly(pool: *mut Pool, id: Id, names: &[String]) -> bool {
-    if lookup(pool, id, "solvable:name").map_or(false, |n| names.contains(&n)) {
+    if lookup(pool, id, "solvable:name").is_some_and(|n| names.contains(&n)) {
         return true;
     }
     let key = pool_str2id(pool, c"solvable:provides".as_ptr(), 0);
@@ -242,7 +242,7 @@ unsafe fn is_installonly(pool: *mut Pool, id: Id, names: &[String]) -> bool {
     pool_lookup_idarray(pool, id, key, &mut q);
     let found = (0..q.count.max(0) as usize).any(|i| {
         let dep = pool_dep2str(pool, *q.elements.add(i));
-        !dep.is_null() && CStr::from_ptr(dep).to_str().map_or(false, |d| names.iter().any(|n| n == d.split(' ').next().unwrap_or(d)))
+        !dep.is_null() && CStr::from_ptr(dep).to_str().is_ok_and(|d| names.iter().any(|n| n == d.split(' ').next().unwrap_or(d)))
     });
     queue_free(&mut q);
     found
@@ -274,7 +274,7 @@ type Loaded =(*mut Pool, Vec<(c_int, c_int, usize)>, Option<(c_int, c_int)>);
 fn link_rpmdb(root: &str) {
     let old = crate::util::under(root, "/var/lib/rpm");
     let new = crate::util::under(root, "/usr/lib/sysimage/rpm");
-    let empty_dir = std::fs::symlink_metadata(&old).map_or(false, |m| m.is_dir()) && std::fs::read_dir(&old).map_or(false, |mut d| d.next().is_none());
+    let empty_dir = std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_dir()) && std::fs::read_dir(&old).is_ok_and(|mut d| d.next().is_none());
     let has_db = ["rpmdb.sqlite", "Packages.db", "Packages"].iter().any(|f| new.join(f).exists());
     if empty_dir && has_db && std::fs::remove_dir(&old).is_ok() {
         let _ = std::os::unix::fs::symlink("../../usr/lib/sysimage/rpm", &old);
@@ -396,7 +396,7 @@ unsafe fn solvables(pool: *mut Pool, spans: &[(c_int, c_int)]) -> Vec<(String, S
 /// Turn what the user typed into a libsolv dependency: a name, a capability, or `name-version[-release]`.
 /// The second value says that a version was named (so an older package may be wanted).
 unsafe fn resolve_spec(pool: *mut Pool, available: &std::collections::HashSet<String>, token: &str) -> Result<(Id, bool), String> {
-    let plain = !token.contains(|c: char| c == '(' || c == '/' || c == ' ' || c == '=' || c == '<' || c == '>');
+    let plain = !token.contains(['(', '/', ' ', '=', '<', '>']);
     if plain && !available.contains(token) {
         // name-version or name-version-release: try the split points from the right
         for (i, _) in token.match_indices('-').collect::<Vec<_>>().into_iter().rev() {

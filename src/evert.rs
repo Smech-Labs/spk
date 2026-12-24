@@ -70,7 +70,7 @@ pub fn is_banned(banned: &[String], name: &str, rpmevr: &str, arch: &str) -> boo
         return false;
     }
     let nevra = normalize(&format!("{name}-{rpmevr}.{arch}"));
-    banned.iter().any(|b| *b == nevra)
+    banned.contains(&nevra)
 }
 
 #[cfg(test)]

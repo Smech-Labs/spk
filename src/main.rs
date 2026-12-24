@@ -32,7 +32,7 @@ fn protected_names(root: &str) -> Vec<String> {
     let mut names: Vec<String> = PROTECTED.iter().map(|s| s.to_string()).collect();
     for dir in ["/etc/spk/protected.d", "/etc/dnf/protected.d"] {
         let Ok(rd) = std::fs::read_dir(util::under(root, dir)) else { continue };
-        for path in rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "conf")) {
+        for path in rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "conf")) {
             let Ok(text) = std::fs::read_to_string(path) else { continue };
             names.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
                 .filter(|l| !l.contains("dnf")).map(str::to_string));
@@ -216,7 +216,7 @@ fn apply_evert(repos: &[RepoSource], request: Request) -> Result<Request, String
 fn warn_higher_epoch(flags: &Flags, root: &str, steps: &[Step]) {
     let Some(only) = &flags.only_repo else { return };
     let Ok(mut cfg) = config::load(&util::root()) else { return };
-    if cfg.override_enabled(&flags.disable, &flags.enable).is_err() || cfg.override_enabled(&[only.clone()], &[]).is_err() {
+    if cfg.override_enabled(&flags.disable, &flags.enable).is_err() || cfg.override_enabled(std::slice::from_ref(only), &[]).is_err() {
         return;
     }
     let Ok(others) = sources(&cfg, root, flags.cached) else { return };
@@ -280,7 +280,7 @@ fn run_transaction(cfg: &config::Config, root: &str, flags: &Flags, request: Req
         println!("\nDownloading:");
     }
     let files = fetch::download(&steps, &cache, false)?;
-    let gpgcheck = steps.iter().filter(|s| s.action != Action::Erase).all(|s| cfg.find(&s.repo).map_or(true, |r| r.gpgcheck));
+    let gpgcheck = steps.iter().filter(|s| s.action != Action::Erase).all(|s| cfg.find(&s.repo).is_none_or(|r| r.gpgcheck));
     let mut keys: Vec<String> = cfg.active().iter().filter(|r| r.gpgcheck).filter_map(|r| r.gpgkey.clone()).filter(|k| std::path::Path::new(k).exists()).collect();
     keys.sort();
     keys.dedup();
@@ -444,7 +444,7 @@ fn cmd_repo(cfg: &mut config::Config, args: &[String]) -> Result<(), String> {
 fn load(flags: &Flags) -> Result<config::Config, String> {
     let mut cfg = config::load(&util::root())?;
     match &flags.only_repo {
-        Some(id) => cfg.override_enabled(&["*".to_string()], &[id.clone()])?,
+        Some(id) => cfg.override_enabled(&["*".to_string()], std::slice::from_ref(id))?,
         None => cfg.override_enabled(&flags.disable, &flags.enable)?,
     }
     rpmsolv::set_allow_erasing(flags.allow_erasing);

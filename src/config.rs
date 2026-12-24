@@ -74,7 +74,7 @@ pub fn parse_file(text: &str, file: &Path) -> Result<Vec<Repo>, String> {
     }
     for (id, kv) in sections {
         let get = |k: &str| kv.iter().rev().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-        let enabled = get("enabled").map_or(true, |v| truthy(&v));
+        let enabled = get("enabled").is_none_or(|v| truthy(&v));
         let first = |v: String| v.split(|c: char| c.is_whitespace() || c == ',').find(|x| !x.is_empty()).map(|x| x.to_string());
         let mut bases: Vec<String> = get("baseurl").unwrap_or_default().split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).map(str::to_string).collect();
         let baseurl = if bases.is_empty() { String::new() } else { bases.remove(0) };
@@ -91,8 +91,8 @@ pub fn parse_file(text: &str, file: &Path) -> Result<Vec<Repo>, String> {
             enabled,
             priority: get("priority").and_then(|v| v.trim().parse().ok()).unwrap_or(99),
             gpgkey: get("gpgkey").and_then(first).map(|k| k.strip_prefix("file://").map(|p| p.to_string()).unwrap_or(k)),
-            gpgcheck: get("gpgcheck").map_or(true, |v| truthy(&v)),
-            repo_gpgcheck: get("repo_gpgcheck").map_or(false, |v| truthy(&v)),
+            gpgcheck: get("gpgcheck").is_none_or(|v| truthy(&v)),
+            repo_gpgcheck: get("repo_gpgcheck").is_some_and(|v| truthy(&v)),
             file: file.to_path_buf(),
         });
     }
@@ -102,7 +102,7 @@ pub fn parse_file(text: &str, file: &Path) -> Result<Vec<Repo>, String> {
 /// Read every `*.repo` file of `dir` (in name order).
 pub fn load_from(dir: &Path) -> Result<Config, String> {
     let mut files: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().map_or(false, |x| x == "repo")).collect(),
+        Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "repo")).collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
     };
@@ -186,7 +186,7 @@ pub fn set_enabled_in(text: &str, id: &str, enabled: bool) -> String {
             }
             continue;
         }
-        if in_sec && !done && t.split_once('=').map_or(false, |(k, _)| k.trim().eq_ignore_ascii_case("enabled")) {
+        if in_sec && !done && t.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("enabled")) {
             out.push(want.clone());
             done = true;
             continue;

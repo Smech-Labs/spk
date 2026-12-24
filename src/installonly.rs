@@ -46,11 +46,11 @@ fn matches_release(name: &str, rpmevr: &str, arch: &str, release: &str) -> bool 
     let vr = rpmevr.split_once(':').map_or(rpmevr, |(_, v)| v);
     let own = format!("{vr}.{arch}");
     // debug and other variants append +name to uname -r
-    name.starts_with("kernel") && (release == own || release.strip_prefix(&own).map_or(false, |rest| rest.starts_with('+')))
+    name.starts_with("kernel") && (release == own || release.strip_prefix(&own).is_some_and(|rest| rest.starts_with('+')))
 }
 
 pub fn is_running(root: &str, name: &str, rpmevr: &str, arch: &str) -> bool {
-    running(root).map_or(false, |r| matches_release(name, rpmevr, arch, &r))
+    running(root).is_some_and(|r| matches_release(name, rpmevr, arch, &r))
 }
 
 #[cfg(test)]

@@ -99,7 +99,7 @@ pub fn apply(root: &str, steps: &[Step], files: &[Option<PathBuf>], gpgcheck: bo
     if runs.len() == 2 {
         let mut test = command("-U", &runs[0].1);
         test.arg("--test");
-        if !test.output().map_or(false, |o| o.status.success()) {
+        if !test.output().is_ok_and(|o| o.status.success()) {
             runs.reverse();
         }
     }
