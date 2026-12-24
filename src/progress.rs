@@ -36,15 +36,15 @@ fn utf8() -> bool {
         .is_some_and(|s| s.to_ascii_lowercase().replace('-', "").contains("utf8"))
 }
 
-/// The bar itself: `what ▐████░░░░▌ 42%  detail`, fitted into `width` columns.
+/// The bar itself: `what [████░░░░] 42%  detail`, fitted into `width` columns.
 pub fn render(what: &str, fraction: f64, detail: &str, width: usize, unicode: bool) -> String {
     let fraction = fraction.clamp(0.0, 1.0);
-    let (left, full, empty, right) = if unicode { ('▐', '█', '░', '▌') } else { ('[', '#', '.', ']') };
+    let (full, empty) = if unicode { ('█', '░') } else { ('#', '.') };
     let width = width.max(20) - 1;
     let cells = (width / 3).clamp(8, 40);
     let filled = (fraction * cells as f64) as usize;
     let bar: String = (0..cells).map(|i| if i < filled { full } else { empty }).collect();
-    let line = format!("  {what:<11} {left}{bar}{right} {:>3}%  {detail}", (fraction * 100.0) as u32);
+    let line = format!("  {what:<11} [{bar}] {:>3}%  {detail}", (fraction * 100.0) as u32);
     line.chars().take(width).collect()
 }
 
