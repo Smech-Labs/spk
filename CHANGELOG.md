@@ -1,51 +1,69 @@
 # Changelog
 
-## 2.7.1 (in progress)
+## 2.7.1
 
-Release criterion (Smech): Plasma Discover recognizes spk, picks it as a backend and installs Firefox.
+spk now has a front end in Plasma Discover and behaves like a full replacement for DNF on a current Fedora.
+Release test: Discover picks spk as its backend, installs Firefox, and Firefox launches.
 
-Done so far:
-- Listing, search and info no longer load the file lists, which only dependency solving needs.
-- The confirmation asks `[Y/N/S]` (yes, no, simulate); simulating lists every action, has rpm test it and changes nothing.
-- Every action is reported while it happens: phases, packages, scriptlets, triggers and key imports.
-- A progress bar of spk's own for downloading, installing and removing packages, shown on terminals only.
-- A metalink server that lags behind the mirrors no longer breaks updates: cached, already verified metadata is kept
-  when a mirror serves exactly it and the metalink only knows older files. Found by the Discover install test.
-- A checksum that cannot be computed is reported as that, not as a mirror mismatch.
-- A running smech-linux kernel is protected like any other kernel.
-- Repository files are read from all the directories DNF uses, including `/usr/share/dnf5/repos.d` (where Fedora
-  Rawhide now ships them) and the override directories; `spk repo enable|disable` writes an override for a packaged
-  file instead of editing it. Found by the release test: spk saw no repositories on a current Fedora.
+### Changes you may need to act on
+
+- The confirmation is now `Proceed? [Y/N/S]`. `y` installs, `s` simulates, and anything else, including Enter, cancels.
+- In `--json` output the key `evr` is now `rpmevr`, in packages and in plan steps. RPM's Epoch:Version-Release is
+  written RPMEVR, because EVR means Evert in SmechOS. Front ends that read `evr` must be updated.
+
+### Installing and removing
+
+- A progress bar for downloading (bytes and speed), installing and removing, shown on terminals.
+- Every action is reported as it happens: phases, packages, scriptlets, triggers and key imports. Shell scriptlets
+  also print the commands they run.
+- Simulate lists what would be installed and removed with the scriptlets each package brings, has `rpm` test the
+  transaction, changes nothing and asks again. It downloads the packages to do this.
+- Install-only packages (kernels, including `smech-linux`) are added next to the old ones. `installonly_limit`
+  (default 3) is kept and the running kernel is never removed.
+
+### New commands and options
+
 - `spk distro-sync [pkg...]` makes packages match the repositories exactly, downgrading where they offer an older
-  version (dnf distro-sync). `spk downgrade <pkg>...` moves to the next older version.
-- `spk install name-version` and `name-version-release` select a version; an older one is installed as a downgrade.
-- Tested: several packages in one `install`, one unknown name failing the whole command, upgrade not downgrading.
+  version. `spk downgrade <pkg>...` moves to the next older version.
+- `spk install name-version` and `name-version-release` select a version.
+- `list updates`.
+- `--only-repo=<id>` solves against one repository alone.
+- `--allowerasing` lets the solver remove installed packages to resolve a conflict. Protected packages are still
+  refused.
+- `--json` output for front ends: queries print arrays, transactions print JSON lines.
 
-- `--json` output for front ends (queries print arrays, transactions print JSON lines); `list updates`.
-- `spk update` installs the repository's AppStream catalog (repomd data types `appstream` and `appstream-icons`) into
-  `/var/cache/swcatalog`, so software centers can list applications.
-- RPM-style version comparison; JSON listings show the newest version of each package.
-- **Naming (JSON change):** SmechOS writes RPM's Epoch:Version-Release as RPMEVR, because EVR means Evert in SmechOS. In `--json`
-  output the key `evr` is now `rpmevr`, in packages and in plan steps. The code follows (`rpmevr_cmp`, the `rpmevr` fields).
-  libsolv's own `solvable:evr` key is not ours and keeps its name. Front ends that read `evr` (the Discover backend) must read `rpmevr`.
+### Repositories
 
-- `--only-repo=<id>` solves against one repository alone (disables the others for the run). Used for a snapshot pivot or an
-  Evert: `spk distro-sync --only-repo=<snapshot>` cannot be outvoted by a higher build in another repository.
-- `--allowerasing` lets the solver remove installed packages to resolve a conflict (spk's protected packages are still refused).
-- `evert` marker: a repository can publish repomd data type `evert` listing withdrawn builds. spk hides them, replaces
-  installed ones with the best remaining build, and runs `upgrade` as a distro-sync while the marker is present.
-- With `--only-repo`, spk warns when another enabled repository still offers a higher-epoch build.
-- Install-only packages (kernels): new versions are added, not swapped in; `installonly_limit` (default 3) is kept
-  and the running kernel is never removed.
+- Repository files are read from all the directories DNF uses, including `/usr/share/dnf5/repos.d`, and their override
+  directories. `spk repo enable|disable` writes an override for a packaged file instead of editing it.
 - `metalink` and `mirrorlist` repositories, and several `baseurl` entries, with fallback between mirrors.
-- `$releasever` as DNF finds it (`--releasever`, `/etc/dnf/vars`, `system-release(releasever)`), also in `gpgkey`.
-- A freshly built root with an empty `/var/lib/rpm` is read correctly, and a database spk cannot read is an error
-  instead of an empty system.
-- No distribution-specific names in spk: protected packages come from a small built-in list, the `system-release`
-  provider and `protected.d` files (spk's and DNF's).
+- `$releasever` is found as DNF finds it (`--releasever`, `/etc/dnf/vars`, `system-release(releasever)`), also in
+  `gpgkey`.
+- `spk update` installs the repository's AppStream catalog, so software centers can list applications.
+- Evert: a repository can publish a list of withdrawn builds. spk hides them, replaces installed ones with the best
+  remaining build, and runs `upgrade` as a distro-sync while the list is published.
+- With `--only-repo`, spk warns when another enabled repository still offers a higher-epoch build.
 
-To do: the Plasma Discover backend is in `github.com/Smech-Labs/smechos-discover-spk` and passes its tests; the install
-test in a real session (Discover installs Firefox) is what is left.
+### Fixes
+
+- spk saw no repositories on a current Fedora Rawhide.
+- A metalink server lagging behind the mirrors made every update fail. Cached, already verified metadata is now kept
+  when a mirror serves exactly it and the metalink only knows older files.
+- A checksum that could not be computed was reported as a mirror mismatch.
+- Version comparison: numbers are compared without their leading zeros.
+- A freshly built root with an empty `/var/lib/rpm` is read correctly, and a database that cannot be read is an error
+  instead of an empty system.
+- No distribution-specific names are left in spk: protected packages come from a small built-in list, the
+  `system-release` provider and the `protected.d` files of spk and DNF.
+
+### Performance
+
+- Listing, search and info no longer load the file lists. On Fedora Rawhide, `list all` went from 13.3 s and 441 MiB
+  to 5.9 s and 195 MiB.
+
+### Plasma Discover
+
+The backend is separate: [smechos-discover-spk](https://github.com/Smech-Labs/smechos-discover-spk).
 
 ## 2.7.0.2
 
