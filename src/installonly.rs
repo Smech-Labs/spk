@@ -46,7 +46,7 @@ fn matches_release(name: &str, rpmevr: &str, arch: &str, release: &str) -> bool 
     let vr = rpmevr.split_once(':').map_or(rpmevr, |(_, v)| v);
     let own = format!("{vr}.{arch}");
     // debug and other variants append +name to uname -r
-    name.starts_with("kernel") && (release == own || release.strip_prefix(&own).is_some_and(|rest| rest.starts_with('+')))
+    (name.starts_with("kernel") || name.starts_with("smech-linux")) && (release == own || release.strip_prefix(&own).is_some_and(|rest| rest.starts_with('+')))
 }
 
 pub fn is_running(root: &str, name: &str, rpmevr: &str, arch: &str) -> bool {
@@ -69,6 +69,7 @@ mod tests {
     #[test]
     fn knows_the_running_kernel() {
         assert!(matches_release("kernel-core", "6.19.1-200.fc44", "x86_64", "6.19.1-200.fc44.x86_64"));
+        assert!(matches_release("smech-linux-core", "7.4.0-59.smech1", "x86_64", "7.4.0-59.smech1.x86_64"));
         assert!(matches_release("kernel-debug", "6.19.1-200.fc44", "x86_64", "6.19.1-200.fc44.x86_64+debug"));
         assert!(!matches_release("kernel-core", "6.19.2-200.fc44", "x86_64", "6.19.1-200.fc44.x86_64"));
         assert!(!matches_release("bash", "6.19.1-200.fc44", "x86_64", "6.19.1-200.fc44.x86_64"));
