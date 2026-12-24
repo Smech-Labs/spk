@@ -5,6 +5,9 @@
 Release criterion (Smech): Plasma Discover recognizes spk, picks it as a backend and installs Firefox.
 
 Done so far:
+- Repository files are read from all the directories DNF uses, including `/usr/share/dnf5/repos.d` (where Fedora
+  Rawhide now ships them) and the override directories; `spk repo enable|disable` writes an override for a packaged
+  file instead of editing it. Found by the release test: spk saw no repositories on a current Fedora.
 - `spk distro-sync [pkg...]` makes packages match the repositories exactly, downgrading where they offer an older
   version (dnf distro-sync). `spk downgrade <pkg>...` moves to the next older version.
 - `spk install name-version` and `name-version-release` select a version; an older one is installed as a downgrade.
@@ -17,7 +20,8 @@ Done so far:
 - **Naming (JSON change):** SmechOS writes RPM's Epoch:Version-Release as RPMEVR, because EVR means Evert in SmechOS. In `--json`
   output the key `evr` is now `rpmevr`, in packages and in plan steps. The code follows (`rpmevr_cmp`, the `rpmevr` fields).
   libsolv's own `solvable:evr` key is not ours and keeps its name. Front ends that read `evr` (the Discover backend) must read `rpmevr`.
-- `--only-repo=<id>` solves against one repository alone (disables the others for the run). Used for a snapshot pivot or an
+
+- `--only-repo=<id>` solves against one repository alone (disables the others for the run). Used for a snapshot pivot or an
   Evert: `spk distro-sync --only-repo=<snapshot>` cannot be outvoted by a higher build in another repository.
 - `--allowerasing` lets the solver remove installed packages to resolve a conflict (spk's protected packages are still refused).
 - `evert` marker: a repository can publish repomd data type `evert` listing withdrawn builds. spk hides them, replaces

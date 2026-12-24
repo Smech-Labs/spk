@@ -1,5 +1,7 @@
-//! Repository configuration: standard `.repo` files (the format dnf, yum and zypper read), by default every
-//! `*.repo` in `/etc/yum.repos.d/` (override the directory with `SPK_REPO_DIR`).
+//! Repository configuration: standard `.repo` files (the format dnf, yum and zypper read), by default from the
+//! directories DNF reads: `/etc/yum.repos.d/`, `/etc/distro.repos.d/` and `/usr/share/dnf5/repos.d/`, plus the
+//! override files in `/usr/share/dnf5/repos.override.d/` and `/etc/dnf/repos.override.d/`.  `SPK_REPO_DIR`
+//! replaces all of them with one directory.
 //!
 //! spk has no built-in repositories and no notion of channels or of any particular distribution: whatever the
 //! `.repo` files describe is what it uses, so any repository layout works. Which repositories are used is
@@ -39,85 +41,142 @@ pub struct Config {
     pub repos: Vec<Repo>,
 }
 
-pub fn repo_dir() -> PathBuf {
+/// Where `.repo` files are read from, and where their overrides are.
+pub struct Dirs {
+    /// In order of precedence: a file name or repository id found earlier hides a later one.
+    pub repos: Vec<PathBuf>,
+    /// In order of application: later ones win.
+    pub overrides: Vec<PathBuf>,
+}
+
+pub fn dirs() -> Dirs {
     match std::env::var("SPK_REPO_DIR") {
-        Ok(d) if !d.is_empty() => PathBuf::from(d),
-        _ => PathBuf::from("/etc/yum.repos.d"),
+        Ok(d) if !d.is_empty() => Dirs { repos: vec![PathBuf::from(d)], overrides: Vec::new() },
+        _ => Dirs {
+            repos: ["/etc/yum.repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d"].map(PathBuf::from).to_vec(),
+            overrides: ["/usr/share/dnf5/repos.override.d", "/etc/dnf/repos.override.d"].map(PathBuf::from).to_vec(),
+        },
     }
 }
+
+/// The file `spk repo enable|disable` writes for a repository whose own file belongs to a package.
+const OVERRIDE_FILE: &str = "/etc/dnf/repos.override.d/99-spk.repo";
 
 fn truthy(v: &str) -> bool {
     matches!(v.trim(), "1" | "true" | "yes" | "on")
 }
 
-/// Parse one `.repo` file. Sections without a usable baseurl are an error unless they are disabled.
-pub fn parse_file(text: &str, file: &Path) -> Result<Vec<Repo>, String> {
-    let mut out: Vec<Repo> = Vec::new();
-    let mut cur: Option<(String, Vec<(String, String)>)> = None;
-    let mut sections = Vec::new();
+type Section = (String, Vec<(String, String)>);
+
+fn sections(text: &str) -> Vec<Section> {
+    let mut cur: Option<Section> = None;
+    let mut out = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            if let Some(s) = cur.take() {
-                sections.push(s);
-            }
+            out.extend(cur.take());
             cur = Some((line[1..line.len() - 1].trim().to_string(), Vec::new()));
         } else if let (Some((_, kv)), Some((k, v))) = (cur.as_mut(), line.split_once('=')) {
             kv.push((k.trim().to_lowercase(), v.trim().to_string()));
         }
     }
-    if let Some(s) = cur.take() {
-        sections.push(s);
-    }
-    for (id, kv) in sections {
-        let get = |k: &str| kv.iter().rev().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-        let enabled = get("enabled").is_none_or(|v| truthy(&v));
-        let first = |v: String| v.split(|c: char| c.is_whitespace() || c == ',').find(|x| !x.is_empty()).map(|x| x.to_string());
-        let mut bases: Vec<String> = get("baseurl").unwrap_or_default().split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).map(str::to_string).collect();
-        let baseurl = if bases.is_empty() { String::new() } else { bases.remove(0) };
-        let (metalink, mirrorlist) = (get("metalink").and_then(first), get("mirrorlist").and_then(first));
-        if enabled && baseurl.is_empty() && metalink.is_none() && mirrorlist.is_none() {
-            return Err(format!("repository '{id}' ({}) has no baseurl, metalink or mirrorlist", file.display()));
-        }
-        out.push(Repo {
-            name: id,
-            baseurl,
-            metalink,
-            mirrorlist,
-            more_baseurls: bases,
-            enabled,
-            priority: get("priority").and_then(|v| v.trim().parse().ok()).unwrap_or(99),
-            gpgkey: get("gpgkey").and_then(first).map(|k| k.strip_prefix("file://").map(|p| p.to_string()).unwrap_or(k)),
-            gpgcheck: get("gpgcheck").is_none_or(|v| truthy(&v)),
-            repo_gpgcheck: get("repo_gpgcheck").is_some_and(|v| truthy(&v)),
-            file: file.to_path_buf(),
-        });
-    }
-    Ok(out)
+    out.extend(cur.take());
+    out
 }
 
-/// Read every `*.repo` file of `dir` (in name order).
-pub fn load_from(dir: &Path) -> Result<Config, String> {
+/// One section as a repository.  Sections without a usable address are an error unless they are disabled.
+fn repo((id, kv): Section, file: &Path) -> Result<Repo, String> {
+    let get = |k: &str| kv.iter().rev().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+    let enabled = get("enabled").is_none_or(|v| truthy(&v));
+    let first = |v: String| v.split(|c: char| c.is_whitespace() || c == ',').find(|x| !x.is_empty()).map(|x| x.to_string());
+    let mut bases: Vec<String> = get("baseurl").unwrap_or_default().split(|c: char| c.is_whitespace() || c == ',').filter(|x| !x.is_empty()).map(str::to_string).collect();
+    let baseurl = if bases.is_empty() { String::new() } else { bases.remove(0) };
+    let (metalink, mirrorlist) = (get("metalink").and_then(first), get("mirrorlist").and_then(first));
+    if enabled && baseurl.is_empty() && metalink.is_none() && mirrorlist.is_none() {
+        return Err(format!("repository '{id}' ({}) has no baseurl, metalink or mirrorlist", file.display()));
+    }
+    Ok(Repo {
+        name: id,
+        baseurl,
+        metalink,
+        mirrorlist,
+        more_baseurls: bases,
+        enabled,
+        priority: get("priority").and_then(|v| v.trim().parse().ok()).unwrap_or(99),
+        gpgkey: get("gpgkey").and_then(first).map(|k| k.strip_prefix("file://").map(|p| p.to_string()).unwrap_or(k)),
+        gpgcheck: get("gpgcheck").is_none_or(|v| truthy(&v)),
+        repo_gpgcheck: get("repo_gpgcheck").is_some_and(|v| truthy(&v)),
+        file: file.to_path_buf(),
+    })
+}
+
+/// Parse one `.repo` file.
+#[cfg(test)]
+pub fn parse_file(text: &str, file: &Path) -> Result<Vec<Repo>, String> {
+    sections(text).into_iter().map(|s| repo(s, file)).collect()
+}
+
+/// The `*.repo` files of a directory in name order; a missing directory has none.
+fn repo_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "repo")).collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
     };
     files.sort();
-    let mut repos = Vec::new();
-    for f in &files {
-        let text = std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?;
-        repos.extend(parse_file(&text, f)?);
+    Ok(files)
+}
+
+fn read(f: &Path) -> Result<String, String> {
+    std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))
+}
+
+/// Whether an override section's id (which may use `*`) names the repository.
+fn id_matches(pattern: &str, id: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == id,
+        Some((head, rest)) => id.strip_prefix(head).is_some_and(|tail| {
+            (0..=tail.len()).any(|i| tail.is_char_boundary(i) && id_matches(rest, &tail[i..]))
+        }),
     }
-    Ok(Config { repos })
+}
+
+pub fn load_from(dirs: &Dirs) -> Result<Config, String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut files = Vec::new();
+    for dir in &dirs.repos {
+        for f in repo_files(dir)? {
+            if names.insert(f.file_name().map(|n| n.to_owned())) {
+                files.push(f);
+            }
+        }
+    }
+    let mut found: Vec<(Section, PathBuf)> = Vec::new();
+    for f in &files {
+        for s in sections(&read(f)?) {
+            if !found.iter().any(|(o, _)| o.0 == s.0) {
+                found.push((s, f.clone()));
+            }
+        }
+    }
+    for dir in &dirs.overrides {
+        for f in repo_files(dir)? {
+            for (pattern, kv) in sections(&read(&f)?) {
+                for (s, _) in found.iter_mut().filter(|(s, _)| id_matches(&pattern, &s.0)) {
+                    s.1.extend(kv.iter().cloned());
+                }
+            }
+        }
+    }
+    Ok(Config { repos: found.into_iter().map(|(s, f)| repo(s, &f)).collect::<Result<_, _>>()? })
 }
 
 /// The repositories, with the variables of the target root filled in.
 pub fn load(root: &str) -> Result<Config, String> {
-    let mut cfg = load_from(&repo_dir())?;
+    let mut cfg = load_from(&dirs())?;
     cfg.expand(root);
     Ok(cfg)
 }
@@ -202,11 +261,25 @@ pub fn set_enabled_in(text: &str, id: &str, enabled: bool) -> String {
     out.join("\n") + "\n"
 }
 
-/// Enable or disable a repository by editing the file that defines it.
+/// Enable or disable a repository: in its own file, or, for a file a package ships under /usr, in an override.
 pub fn set_enabled(cfg: &Config, name: &str, enabled: bool) -> Result<(), String> {
     let r = cfg.find(name).ok_or(format!("no repository named '{name}'"))?;
-    let text = std::fs::read_to_string(&r.file).map_err(|e| format!("cannot read {}: {e}", r.file.display()))?;
-    std::fs::write(&r.file, set_enabled_in(&text, name, enabled)).map_err(|e| format!("cannot write {}: {e}", r.file.display()))
+    let vendor = r.file.starts_with("/usr");
+    let file = if vendor { PathBuf::from(OVERRIDE_FILE) } else { r.file.clone() };
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if vendor && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
+    };
+    let new = if sections(&text).iter().any(|s| s.0 == name) {
+        set_enabled_in(&text, name, enabled)
+    } else {
+        format!("{text}[{name}]\nenabled={}\n", u8::from(enabled))
+    };
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&file, new).map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 #[cfg(test)]
@@ -273,7 +346,24 @@ mod tests {
 
     #[test]
     fn missing_directory_means_no_repositories() {
-        let c = load_from(Path::new("/nonexistent/spk-test")).unwrap();
+        let c = load_from(&Dirs { repos: vec!["/nonexistent/spk-test".into()], overrides: vec![] }).unwrap();
         assert!(c.repos.is_empty());
+    }
+
+    #[test]
+    fn earlier_directories_win_and_overrides_apply() {
+        let t = std::env::temp_dir().join(format!("spk-dirs-{}", std::process::id()));
+        let (etc, usr, over) = (t.join("etc"), t.join("usr"), t.join("over"));
+        for d in [&etc, &usr, &over] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(etc.join("a.repo"), "[a]\nbaseurl=http://etc/\n").unwrap();
+        std::fs::write(usr.join("a.repo"), "[hidden]\nbaseurl=http://usr/\n").unwrap();
+        std::fs::write(usr.join("b.repo"), "[a]\nbaseurl=http://usr/\n[b-main]\nbaseurl=http://b/\nenabled=1\n").unwrap();
+        std::fs::write(over.join("9.repo"), "[b-*]\nenabled=0\n").unwrap();
+        let c = load_from(&Dirs { repos: vec![etc, usr], overrides: vec![over] }).unwrap();
+        std::fs::remove_dir_all(t).unwrap();
+        let got: Vec<(&str, &str, bool)> = c.repos.iter().map(|r| (r.name.as_str(), r.baseurl.as_str(), r.enabled)).collect();
+        assert_eq!(got, [("a", "http://etc/", true), ("b-main", "http://b/", false)]);
     }
 }
