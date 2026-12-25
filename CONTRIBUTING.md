@@ -29,15 +29,12 @@ git rebase --signoff <base>     # a whole range of commits
 
 ## AI-assisted contributions
 
-Parts of this codebase were written with AI coding assistants
-(disclosed via `Co-Authored-By:` trailers in the relevant commits,
-same convention used across every Smech Labs repo). This is not
-hidden and contributions written with AI assistance are welcome under
-the same terms as any other contribution — but you are certifying the
-DCO either way, which means you're taking the same responsibility for
-the code's origin and correctness regardless of how the first draft
-was produced. Understand what you're submitting before signing off on
-it; don't sign off on code you haven't read.
+AI-assisted work is welcome under the same terms as any other contribution.
+Disclose the tool with an `Assisted-by: <tool and model>` trailer. Older commits
+used `Co-Authored-By:` for this; that trailer is now only for people.
+
+Only a person signs off. You certify the DCO however the first draft was
+produced, so read and understand the code before you sign.
 
 ## License
 
